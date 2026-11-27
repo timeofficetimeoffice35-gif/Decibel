@@ -1710,12 +1710,13 @@ def _walk(w):
 
 
 def apply_lock():
-    try: free = {str(rf), str(rt), str(rid), str(qs), str(pg_from), str(pg_to), str(pg_id), str(del_ids)}                                                               # the report date filters only choose what to look at
+    try: free = {str(rf), str(rt), str(rid), str(qs), str(pg_from), str(pg_to), str(pg_id), str(del_ids), str(mt_box), str(mt_n), str(mt_save)}                                                               # the report date filters only choose what to look at
     except NameError: free = set()
     st = ['!disabled'] if EDIT['on'] else ['disabled']
     for w in _walk(root):
         if isinstance(w, ttk.Combobox): continue
         if isinstance(w, ttk.Entry) and str(w.cget('textvariable')) in free: continue
+        if isinstance(w, ttk.Checkbutton) and str(w.cget('variable')) in free: continue                     # Mail Test options are not settings
         if isinstance(w, (ttk.Entry, ttk.Checkbutton)) or (isinstance(w, ttk.Button) and str(w.cget('text')) in LOCK_BTNS): w.state(st)
 
 
@@ -1768,9 +1769,9 @@ edit_btn = ttk.Button(hd, text='Unlock to edit', command=lambda: toggle_edit());
 tk.Frame(root, bg=PRIMARY, height=4).pack(fill='x')
 
 nb = ttk.Notebook(root); nb.pack(fill='both', expand=True, padx=8, pady=(4, 4))
-tab_dash, tab_data, tab_conn, tab_rep, tab_mail = (tk.Frame(nb, bg=BG) for _ in range(5))
-# only 2 visible tabs: Dashboard + Data (employee list). Connectivity / Reports / Email frames are NOT added to the notebook (hidden); their code still runs in the background.
-for t, n in ((tab_dash, 'Dashboard'), (tab_data, 'Data  (employee list)')): nb.add(t, text=n)
+tab_dash, tab_data, tab_mt, tab_conn, tab_rep, tab_mail = (tk.Frame(nb, bg=BG) for _ in range(6))
+# visible tabs: Dashboard + Data (employee list) + Mail Test. Connectivity / Reports / Email frames are NOT added to the notebook (hidden); their code still runs in the background.
+for t, n in ((tab_dash, 'Dashboard'), (tab_data, 'Data  (employee list)'), (tab_mt, 'Mail Test')): nb.add(t, text=n)
 TAB = {'cur': nb.select() or nb.tabs()[0]}
 
 
@@ -2012,6 +2013,109 @@ def show_leavers():
     lines += [f'{k:<14}{e:%d %b %Y}' for e, k in lv[:200]]
     if len(lv) > 200: lines.append(f'... and {len(lv) - 200} more')
     lvbox.config(state='normal'); lvbox.delete('1.0', 'end'); lvbox.insert('end', '\n'.join(lines)); lvbox.config(state='disabled')
+
+
+# ================================================================ Mail Test tab: read the Outlook mailbox (READ ONLY - nothing is deleted / moved / replied / marked as read)
+mt_box, mt_n, mt_save = tk.StringVar(value='td.timeoffice@servis.com'), tk.StringVar(value='30'), tk.BooleanVar(value=False)
+MT_DIR, mt_res = os.path.join(APP, 'MailTest'), queue.Queue()
+m1o, m1 = make_card(tab_mt, 'Mail test  (Outlook, read only)'); m1o.pack(fill='x', padx=12, pady=(10, 6))
+note(m1, 'Reads the latest mails of the mailbox through the Outlook desktop app on this PC (Outlook must be open) and shows sender, subject, attachments and the start of the mail text. '
+         'Nothing is deleted, moved, answered or marked as read. Use it to check that the tool can see the leave / roster mails.').pack(anchor='w', pady=(0, 8))
+mr = tk.Frame(m1, bg='white'); mr.pack(fill='x', pady=3)
+lbl(mr, 'Mailbox', fg=INK, font=FB, width=10, anchor='w').pack(side='left'); ttk.Entry(mr, textvariable=mt_box, width=38).pack(side='left', padx=(0, 20))
+lbl(mr, 'Latest mails').pack(side='left'); ttk.Entry(mr, textvariable=mt_n, width=6, justify='center').pack(side='left', padx=8)
+mr2 = tk.Frame(m1, bg='white'); mr2.pack(fill='x', pady=3)
+ttk.Checkbutton(mr2, text='Also save the Excel / CSV attachments to the test folder', variable=mt_save, style='Card.TCheckbutton').pack(side='left')
+mr3 = tk.Frame(m1, bg='white'); mr3.pack(fill='x', pady=(8, 0))
+mt_run = ttk.Button(mr3, text='Run mail test', style='Primary.TButton'); mt_run.pack(side='left')
+mt_st = tk.StringVar(value='')
+
+
+def mt_copy():
+    root.clipboard_clear(); root.clipboard_append(mt_text.get('1.0', 'end').strip()); mt_st.set('Result copied - paste it in the chat.')
+
+
+def mt_folder():
+    os.makedirs(MT_DIR, exist_ok=True)
+    try: os.startfile(MT_DIR)
+    except Exception: messagebox.showinfo('Test folder', MT_DIR)
+
+
+ttk.Button(mr3, text='Copy result', command=mt_copy).pack(side='left', padx=8); ttk.Button(mr3, text='Open test folder', command=mt_folder).pack(side='left')
+tk.Label(mr3, textvariable=mt_st, bg='white', fg=MUTED, font=FN).pack(side='left', padx=14)
+m2o, m2 = make_card(tab_mt, 'Result'); m2o.pack(fill='both', expand=True, padx=12, pady=(6, 10))
+mt_text = tk.Text(m2, height=16, font=('Consolas', 10), bg='#f6f6f6', fg=INK, relief='flat', bd=0, padx=10, pady=8, wrap='word'); mt_sb = ttk.Scrollbar(m2, orient='vertical', command=mt_text.yview)
+mt_text.configure(yscrollcommand=mt_sb.set); mt_sb.pack(side='right', fill='y'); mt_text.pack(fill='both', expand=True)
+
+
+def mail_test_worker(mailbox, n, save):
+    """Runs in its own thread (Outlook = COM, so the thread needs CoInitialize). Returns the report as one text."""
+    out = []
+    try:
+        import pythoncom
+        from win32com.client import Dispatch
+    except ImportError: return 'pywin32 is not installed on this PC (needed for Outlook). Install it:  pip install pywin32'
+    pythoncom.CoInitialize()
+    try:
+        ns = Dispatch('Outlook.Application').GetNamespace('MAPI')
+        out.append('=== Accounts / mailboxes in Outlook ===')
+        out += ['  - ' + st.Name for st in ns.Folders]
+        inbox = None
+        for st in ns.Folders:                                                        # the mailbox is one of the accounts ...
+            if mailbox.lower() in st.Name.lower():
+                try: inbox = st.Folders['Inbox']; break
+                except Exception: pass
+        if inbox is None:                                                            # ... or a shared mailbox
+            try:
+                rcp = ns.CreateRecipient(mailbox); rcp.Resolve()
+                if rcp.Resolved: inbox = ns.GetSharedDefaultFolder(rcp, 6)
+            except Exception as e: out.append(f'shared mailbox could not be opened: {e}')
+        if inbox is None: out.append(f'\n{mailbox} not found - using the default Inbox.'); inbox = ns.GetDefaultFolder(6)
+        out.append(f'\nFolder: {inbox.FolderPath}   |   mails in it: {inbox.Items.Count}')
+        items = inbox.Items; items.Sort('[ReceivedTime]', True)                      # newest first
+        out.append(f'\n=== Latest {n} mails ===')
+        k = 0
+        for m in items:
+            if k >= n: break
+            try:
+                if m.Class != 43: continue                                           # normal mail items only
+                k += 1
+                names = [m.Attachments.Item(i).FileName for i in range(1, m.Attachments.Count + 1)]
+                sender = ''
+                try:
+                    if m.SenderEmailType == 'EX': sender = m.Sender.GetExchangeUser().PrimarySmtpAddress
+                except Exception: pass
+                sender = sender or m.SenderEmailAddress
+                body = ' '.join((m.Body or '').split())
+                out += [f'\n#{k}  {m.ReceivedTime:%d-%b-%Y %H:%M}   {"UNREAD" if m.UnRead else "read"}', f'   From   : {m.SenderName}  <{sender}>', f'   Subject: {m.Subject}',
+                        f'   Attach : {", ".join(names) if names else "- none -"}', f'   Body   : {body[:200]}{"..." if len(body) > 200 else ""}']
+                if save:
+                    for i, nm in enumerate(names, 1):
+                        if nm.lower().endswith(('.xlsx', '.xls', '.xlsm', '.csv')):
+                            os.makedirs(MT_DIR, exist_ok=True); m.Attachments.Item(i).SaveAsFile(os.path.join(MT_DIR, f'{k}_{re.sub(r"[^A-Za-z0-9._ -]", "_", nm)}'))
+            except Exception as e: out.append(f'   (mail #{k} could not be read: {e})')
+        out.append(f'\nTest complete - {k} mails read.' + (f'  Attachments saved in {MT_DIR}' if save else ''))
+    except Exception as e: out.append(f'\nOutlook error: {e}\n(Outlook desktop must be installed and open on this PC.)')
+    finally: pythoncom.CoUninitialize()
+    return '\n'.join(out)
+
+
+def run_mail_test():
+    try: n = max(1, min(500, int(mt_n.get())))
+    except ValueError: messagebox.showinfo('Mail test', 'Latest mails must be a number.'); return
+    mt_run.config(state='disabled'); mt_st.set('Reading Outlook ... please wait'); mt_text.delete('1.0', 'end')
+    box, sv = mt_box.get().strip(), mt_save.get()
+    threading.Thread(target=lambda: mt_res.put(mail_test_worker(box, n, sv)), daemon=True).start()
+
+
+def mt_poll():
+    try: r = mt_res.get_nowait()
+    except queue.Empty: r = None
+    if r is not None: mt_text.delete('1.0', 'end'); mt_text.insert('end', r); mt_run.config(state='normal'); mt_st.set('Done.')
+    root.after(300, mt_poll)
+
+
+mt_run.config(command=run_mail_test); mt_poll()
 
 
 # ================================================================ Reports tab: backup + activity / deletion reports
