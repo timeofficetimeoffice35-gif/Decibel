@@ -1771,7 +1771,7 @@ tk.Frame(root, bg=PRIMARY, height=4).pack(fill='x')
 nb = ttk.Notebook(root); nb.pack(fill='both', expand=True, padx=8, pady=(4, 4))
 tab_dash, tab_data, tab_mt, tab_conn, tab_rep, tab_mail = (tk.Frame(nb, bg=BG) for _ in range(6))
 # visible tabs: Dashboard + Data (employee list) + Mail Test. Connectivity / Reports / Email frames are NOT added to the notebook (hidden); their code still runs in the background.
-for t, n in ((tab_dash, 'Dashboard'), (tab_data, 'Data  (employee list)'), (tab_mt, 'Mail Test')): nb.add(t, text=n)
+for t, n in ((tab_dash, 'Dashboard'), (tab_data, 'Login'), (tab_mt, 'Mail Test')): nb.add(t, text=n)
 TAB = {'cur': nb.select() or nb.tabs()[0]}
 
 
@@ -1973,11 +1973,7 @@ def start_auto():
 
 
 # ================================================================ Data tab: employee list
-d1o, d1 = make_card(bd, 'Employee list  (Decibel)'); d1o.pack(fill='x', padx=12, pady=(10, 6))
-note(d1, 'The tool logs in to Decibel, opens the employee report (ReportIndex=278), selects Client = Service Tyre Private Limited, ticks Emp ID + Service End Date + Export To Excel and clicks Get Report. Employee ID + Service End Date are read from it (01/01/1900 or a date from today on = active, an earlier date = left). '
-         'Any other Excel / CSV / Google Sheets link or a file path also works. Employees whose end date is before today are deleted from all machines and are never copied. The list is downloaded again on the timer below.').pack(anchor='w', pady=(0, 8))
-lr = tk.Frame(d1, bg='white'); lr.pack(fill='x', pady=3)
-lbl(lr, 'Employee list link', fg=INK, font=FB, width=18, anchor='w').pack(side='left'); ttk.Entry(lr, textvariable=list_url).pack(side='left', fill='x', expand=True)
+d1o, d1 = make_card(bd); d1o.pack(fill='x', padx=12, pady=(10, 6))                  # (card title, description and the 'Employee list link' row were removed - the link stays as saved in the settings)
 lc = tk.Frame(d1, bg='white'); lc.pack(fill='x', pady=3)
 lbl(lc, 'Decibel User ID', width=18, anchor='w').pack(side='left'); ttk.Entry(lc, textvariable=dc_user, width=20).pack(side='left', padx=(0, 20))
 lbl(lc, 'Password').pack(side='left'); dc_pw_e = ttk.Entry(lc, textvariable=dc_pass, width=22, show='*'); dc_pw_e.pack(side='left', padx=8)
