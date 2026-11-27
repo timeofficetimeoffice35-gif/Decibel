@@ -2020,7 +2020,7 @@ mt_box, mt_n, mt_save = tk.StringVar(value='td.timeoffice@servis.com'), tk.Strin
 MT_DIR, mt_res = os.path.join(APP, 'MailTest'), queue.Queue()
 m1o, m1 = make_card(tab_mt, 'Mail test  (Outlook, read only)'); m1o.pack(fill='x', padx=12, pady=(10, 6))
 note(m1, 'Reads the latest mails of the mailbox through the Outlook desktop app on this PC (Outlook must be open) and shows sender, subject, attachments and the start of the mail text. '
-         'Nothing is deleted, moved, answered or marked as read. Use it to check that the tool can see the leave / roster mails.').pack(anchor='w', pady=(0, 8))
+         '"Run mail test" changes nothing (nothing is deleted, moved, answered or marked as read). "Reply OK to the unread mail" shows the newest unread mail, asks you to confirm, and then sends the reply "OK" to its sender only.').pack(anchor='w', pady=(0, 8))
 mr = tk.Frame(m1, bg='white'); mr.pack(fill='x', pady=3)
 lbl(mr, 'Mailbox', fg=INK, font=FB, width=10, anchor='w').pack(side='left'); ttk.Entry(mr, textvariable=mt_box, width=38).pack(side='left', padx=(0, 20))
 lbl(mr, 'Latest mails').pack(side='left'); ttk.Entry(mr, textvariable=mt_n, width=6, justify='center').pack(side='left', padx=8)
@@ -2028,6 +2028,7 @@ mr2 = tk.Frame(m1, bg='white'); mr2.pack(fill='x', pady=3)
 ttk.Checkbutton(mr2, text='Also save the Excel / CSV attachments to the test folder', variable=mt_save, style='Card.TCheckbutton').pack(side='left')
 mr3 = tk.Frame(m1, bg='white'); mr3.pack(fill='x', pady=(8, 0))
 mt_run = ttk.Button(mr3, text='Run mail test', style='Primary.TButton'); mt_run.pack(side='left')
+mt_rep = ttk.Button(mr3, text='Reply "OK" to the unread mail', command=lambda: run_reply_test()); mt_rep.pack(side='left', padx=(8, 0))
 mt_st = tk.StringVar(value='')
 
 
@@ -2048,11 +2049,27 @@ mt_text = tk.Text(m2, height=16, font=('Consolas', 10), bg='#f6f6f6', fg=INK, re
 mt_text.configure(yscrollcommand=mt_sb.set); mt_sb.pack(side='right', fill='y'); mt_text.pack(fill='both', expand=True)
 
 
+def mt_inbox(ns, mailbox, out):
+    """Inbox of the mailbox: one of the Outlook accounts, or a shared mailbox, or (if neither) the default Inbox of this Outlook."""
+    inbox = None
+    for st in ns.Folders:                                                            # the mailbox is one of the accounts ...
+        if mailbox.lower() in st.Name.lower():
+            try: inbox = st.Folders['Inbox']; break
+            except Exception: pass
+    if inbox is None:                                                                # ... or a shared mailbox
+        try:
+            rcp = ns.CreateRecipient(mailbox); rcp.Resolve()
+            if rcp.Resolved: inbox = ns.GetSharedDefaultFolder(rcp, 6)
+        except Exception: out.append('(not a shared mailbox)')
+    if inbox is None: out.append(f'\n{mailbox} is not a separate mailbox here - using the default Inbox of this Outlook (the mails that arrive on this PC).'); inbox = ns.GetDefaultFolder(6)
+    return inbox
+
+
 def mail_test_worker(mailbox, n, save):
     """Runs in its own thread (Outlook = COM, so the thread needs CoInitialize). Returns the report as one text."""
     out = []
     try:
-        import pythoncom
+        import pythoncom, win32timezone                                              # win32timezone: pywin32 needs it to read mail dates (also makes the exe builder include it)
         from win32com.client import Dispatch
     except ImportError: return 'pywin32 is not installed on this PC (needed for Outlook). Install it:  pip install pywin32'
     pythoncom.CoInitialize()
@@ -2060,17 +2077,13 @@ def mail_test_worker(mailbox, n, save):
         ns = Dispatch('Outlook.Application').GetNamespace('MAPI')
         out.append('=== Accounts / mailboxes in Outlook ===')
         out += ['  - ' + st.Name for st in ns.Folders]
-        inbox = None
-        for st in ns.Folders:                                                        # the mailbox is one of the accounts ...
-            if mailbox.lower() in st.Name.lower():
-                try: inbox = st.Folders['Inbox']; break
-                except Exception: pass
-        if inbox is None:                                                            # ... or a shared mailbox
-            try:
-                rcp = ns.CreateRecipient(mailbox); rcp.Resolve()
-                if rcp.Resolved: inbox = ns.GetSharedDefaultFolder(rcp, 6)
-            except Exception as e: out.append(f'shared mailbox could not be opened: {e}')
-        if inbox is None: out.append(f'\n{mailbox} not found - using the default Inbox.'); inbox = ns.GetDefaultFolder(6)
+        try:
+            cu = ns.CurrentUser; ad = ''
+            try: ad = cu.AddressEntry.GetExchangeUser().PrimarySmtpAddress
+            except Exception: ad = cu.Address
+            out.append(f'Signed in as: {cu.Name}  <{ad}>')
+        except Exception: pass
+        inbox = mt_inbox(ns, mailbox, out)
         out.append(f'\nFolder: {inbox.FolderPath}   |   mails in it: {inbox.Items.Count}')
         items = inbox.Items; items.Sort('[ReceivedTime]', True)                      # newest first
         out.append(f'\n=== Latest {n} mails ===')
@@ -2087,7 +2100,9 @@ def mail_test_worker(mailbox, n, save):
                 except Exception: pass
                 sender = sender or m.SenderEmailAddress
                 body = ' '.join((m.Body or '').split())
-                out += [f'\n#{k}  {m.ReceivedTime:%d-%b-%Y %H:%M}   {"UNREAD" if m.UnRead else "read"}', f'   From   : {m.SenderName}  <{sender}>', f'   Subject: {m.Subject}',
+                try: rt = f'{m.ReceivedTime:%d-%b-%Y %H:%M}'
+                except Exception: rt = '(date n/a)'
+                out += [f'\n#{k}  {rt}   {"UNREAD" if m.UnRead else "read"}', f'   From   : {m.SenderName}  <{sender}>', f'   Subject: {m.Subject}',
                         f'   Attach : {", ".join(names) if names else "- none -"}', f'   Body   : {body[:200]}{"..." if len(body) > 200 else ""}']
                 if save:
                     for i, nm in enumerate(names, 1):
@@ -2100,10 +2115,61 @@ def mail_test_worker(mailbox, n, save):
     return '\n'.join(out)
 
 
+def reply_find_worker(mailbox):
+    """Finds the newest UNREAD mail (nothing is changed yet). Result goes to mt_res as ('confirm', info) or text."""
+    try:
+        import pythoncom, win32timezone
+        from win32com.client import Dispatch
+    except ImportError: return 'pywin32 is not installed on this PC (needed for Outlook). Install it:  pip install pywin32'
+    pythoncom.CoInitialize()
+    try:
+        ns, out = Dispatch('Outlook.Application').GetNamespace('MAPI'), []
+        inbox = mt_inbox(ns, mailbox, out)
+        items = inbox.Items.Restrict('[UnRead] = true'); items.Sort('[ReceivedTime]', True)
+        for m in items:
+            if m.Class != 43: continue
+            sender = ''
+            try:
+                if m.SenderEmailType == 'EX': sender = m.Sender.GetExchangeUser().PrimarySmtpAddress
+            except Exception: pass
+            try: rt = f'{m.ReceivedTime:%d-%b-%Y %H:%M}'
+            except Exception: rt = ''
+            return ('confirm', {'id': m.EntryID, 'name': m.SenderName, 'addr': sender or m.SenderEmailAddress, 'subject': m.Subject, 'time': rt, 'unread': items.Count})
+        return 'No unread mail found in ' + inbox.FolderPath + '. Nothing was sent.'
+    except Exception as e: return f'Outlook error: {e}'
+    finally: pythoncom.CoUninitialize()
+
+
+def reply_send_worker(entry_id):
+    """Replies "OK" to the sender only (Reply, not Reply All) and marks the mail as read so it is never answered twice."""
+    try:
+        import pythoncom, win32timezone
+        from win32com.client import Dispatch
+    except ImportError: return 'pywin32 is not installed on this PC.'
+    pythoncom.CoInitialize()
+    try:
+        ns = Dispatch('Outlook.Application').GetNamespace('MAPI'); m = ns.GetItemFromID(entry_id)
+        r = m.Reply()
+        try: r.HTMLBody = '<p>OK</p>' + r.HTMLBody                                   # "OK" on top, the original mail stays quoted below
+        except Exception: r.Body = 'OK\n\n' + r.Body
+        to = r.To; r.Send()
+        try: m.UnRead = False; m.Save()
+        except Exception: pass
+        log(f'Mail test: replied "OK" to {to} (subject: {m.Subject})')
+        return f'Reply "OK" sent to: {to}\nSubject: {m.Subject}\n\nThe mail is now marked as read. Check the Sent Items folder in Outlook.'
+    except Exception as e: return f'The reply could not be sent: {e}'
+    finally: pythoncom.CoUninitialize()
+
+
+def run_reply_test():
+    mt_run.config(state='disabled'); mt_rep.config(state='disabled'); mt_st.set('Looking for the unread mail ... please wait'); mt_text.delete('1.0', 'end')
+    box = mt_box.get().strip(); threading.Thread(target=lambda: mt_res.put(reply_find_worker(box)), daemon=True).start()
+
+
 def run_mail_test():
     try: n = max(1, min(500, int(mt_n.get())))
     except ValueError: messagebox.showinfo('Mail test', 'Latest mails must be a number.'); return
-    mt_run.config(state='disabled'); mt_st.set('Reading Outlook ... please wait'); mt_text.delete('1.0', 'end')
+    mt_run.config(state='disabled'); mt_rep.config(state='disabled'); mt_st.set('Reading Outlook ... please wait'); mt_text.delete('1.0', 'end')
     box, sv = mt_box.get().strip(), mt_save.get()
     threading.Thread(target=lambda: mt_res.put(mail_test_worker(box, n, sv)), daemon=True).start()
 
@@ -2111,7 +2177,13 @@ def run_mail_test():
 def mt_poll():
     try: r = mt_res.get_nowait()
     except queue.Empty: r = None
-    if r is not None: mt_text.delete('1.0', 'end'); mt_text.insert('end', r); mt_run.config(state='normal'); mt_st.set('Done.')
+    if isinstance(r, tuple) and r[0] == 'confirm':
+        i = r[1]; info = f"From   : {i['name']}  <{i['addr']}>\nSubject: {i['subject']}\nReceived: {i['time']}"
+        mt_text.delete('1.0', 'end'); mt_text.insert('end', 'Newest unread mail:\n\n' + info + f"\n\n(unread mails in total: {i['unread']})")
+        if messagebox.askyesno('Reply OK', 'Send the reply "OK" to the sender of this mail?\n\n' + info + '\n\nOnly the sender gets the reply (not Reply All).'):
+            mt_st.set('Sending ...'); threading.Thread(target=lambda: mt_res.put(reply_send_worker(i['id'])), daemon=True).start()
+        else: mt_st.set('Cancelled - nothing was sent.'); mt_run.config(state='normal'); mt_rep.config(state='normal')
+    elif r is not None: mt_text.delete('1.0', 'end'); mt_text.insert('end', r); mt_run.config(state='normal'); mt_rep.config(state='normal'); mt_st.set('Done.')
     root.after(300, mt_poll)
 
 
