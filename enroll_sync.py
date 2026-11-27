@@ -1768,8 +1768,9 @@ edit_btn = ttk.Button(hd, text='Unlock to edit', command=lambda: toggle_edit());
 tk.Frame(root, bg=PRIMARY, height=4).pack(fill='x')
 
 nb = ttk.Notebook(root); nb.pack(fill='both', expand=True, padx=8, pady=(4, 4))
-tab_dash, tab_conn, tab_rep, tab_mail = (tk.Frame(nb, bg=BG) for _ in range(4))
-for t, n in ((tab_dash, 'Dashboard'), (tab_conn, 'Connectivity'), (tab_rep, 'Reports'), (tab_mail, 'Email')): nb.add(t, text=n)
+tab_dash, tab_data, tab_conn, tab_rep, tab_mail = (tk.Frame(nb, bg=BG) for _ in range(5))
+# only 2 visible tabs: Dashboard + Data (employee list). Connectivity / Reports / Email frames are NOT added to the notebook (hidden); their code still runs in the background.
+for t, n in ((tab_dash, 'Dashboard'), (tab_data, 'Data  (employee list)')): nb.add(t, text=n)
 TAB = {'cur': nb.select() or nb.tabs()[0]}
 
 
@@ -1778,7 +1779,9 @@ def _tab_click(e):
     try: idx = nb.index(f'@{e.x},{e.y}')
     except tk.TclError: return None                                                  # not on a tab
     if nb.tabs()[idx] == TAB['cur']: return None
-    if ask_password('Enter the password to open the tab "' + nb.tab(idx, 'text') + '"'): TAB['cur'] = nb.tabs()[idx]; nb.select(idx)
+    if ask_password('Enter the password to open the tab "' + nb.tab(idx, 'text') + '"'):
+        TAB['cur'] = nb.tabs()[idx]; nb.select(idx)
+        if nb.tabs()[idx] == str(tab_data): show_leavers()
     return 'break'
 
 
@@ -1797,17 +1800,8 @@ ttk.Button(bt, text='Save + Start auto sync', style='Primary.TButton', command=l
 ttk.Button(bt, text='Sync now', command=lambda: sync_now()).pack(side='left', padx=8, pady=8)
 ttk.Button(bt, text='Stop', command=lambda: stop_sync()).pack(side='left', pady=8)
 ttk.Button(bt, text='Re-copy all fingerprints + faces', command=lambda: guarded(lambda: sync_now(True), 'Re-copy all fingerprints + faces to the machines')).pack(side='left', padx=8, pady=8)
-ttk.Button(bt, text='Data  (employee list)', command=lambda: open_data()).pack(side='right', padx=12, pady=8)
 bc, br, bm = scroll_tab(tab_conn), scroll_tab(tab_rep), scroll_tab(tab_mail)
-data_win = tk.Toplevel(root); data_win.title('Data - Employee list'); data_win.configure(bg=BG); data_win.transient(root); data_win.withdraw()
-data_win.geometry(f'{min(1060, _w)}x{min(700, _h)}+60+30'); data_win.protocol('WM_DELETE_WINDOW', data_win.withdraw)
-if logo: data_win.iconphoto(False, logo)
-bd = tk.Frame(data_win, bg=BG); bd.pack(fill='both', expand=True)
-
-
-def open_data():
-    if not ask_password('Enter the password to open Data'): return
-    data_win.deiconify(); data_win.lift(); data_win.focus_force(); show_leavers()
+bd = tab_data                                                                     # Data (employee list) is now a normal tab
 
 # ---- settings variables
 S = lambda k: tk.StringVar(value=str(cfg[k])); B = lambda k: tk.BooleanVar(value=bool(cfg[k]))
