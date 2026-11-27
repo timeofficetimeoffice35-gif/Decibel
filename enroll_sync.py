@@ -2573,3 +2573,5 @@ if ask_password('Enter the password to open the program', login=True):
     poll(); root.mainloop()
 else:
     root.destroy()
+
+# build 2026-11-28 (mail test: win32timezone optional, reply OK button)
