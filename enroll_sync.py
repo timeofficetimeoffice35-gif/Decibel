@@ -29,7 +29,7 @@ def log(msg): q.put(msg)
 #            and it is also the password until a new one is set. To change the reset key itself:
 #   python -c "import hashlib;print(hashlib.pbkdf2_hmac('sha256', b'NEWKEY', b'EnrollSync-Servis', 200000).hex())"   -> paste into PW_HASH -> build the exe again.
 # The everyday password set with "Reset password" is kept (hashed) in access.dat in the settings folder of this PC.
-PW_SALT, PW_HASH = b'EnrollSync-Servis', 'b9386cd8c24bbd726abb598cb01765d2ff8a5d11f3f201f73f941ce893adf80b'  # PACK_PW
+PW_SALT, PW_HASH = b'EnrollSync-Servis', 'b9386cd8c24bbd726abb598cb01765d2ff8a5d11f3f201f73f941ce893adf80b'
 PW_FILE = os.path.join(APP, 'access.dat')
 PW_FAIL = {'n': 0, 'until': 0.0}
 
@@ -1787,8 +1787,8 @@ ttk.Button(hd, text='Reset password', command=lambda: reset_password(root)).pack
 tk.Frame(root, bg=RED, height=4).pack(fill='x')
 
 nb = ttk.Notebook(root); nb.pack(fill='both', expand=True, padx=8, pady=(4, 4))
-tab_conn, tab_rep, tab_mail = (tk.Frame(nb, bg=BG) for _ in range(3))
-for t, n in ((tab_conn, 'Connectivity'), (tab_rep, 'Reports'), (tab_mail, 'Email')): nb.add(t, text=n)
+tab_dash, tab_conn, tab_rep, tab_mail = (tk.Frame(nb, bg=BG) for _ in range(4))
+for t, n in ((tab_dash, 'Dashboard'), (tab_conn, 'Connectivity'), (tab_rep, 'Reports'), (tab_mail, 'Email')): nb.add(t, text=n)
 TAB = {'cur': nb.select() or nb.tabs()[0]}
 
 
