@@ -1671,27 +1671,8 @@ def _locked_msg():
 
 
 def ask_password(why='This action', login=False):
-    """Modal password box. True only for the right password; 5 wrong tries lock it for 60 seconds. login=True: the box that opens the program."""
-    if _locked_msg(): return False
-    try: parent = None if login else root.focus_get().winfo_toplevel()
-    except Exception: parent = None if login else root
-    win = _dialog('Enroll Sync - Login' if login else 'Password required', parent)
-    tk.Label(win, text='Enroll Sync - Servis Tyres' if login else 'Password required', font=('Segoe UI', 12, 'bold'), fg=INK, bg='white').pack(anchor='w', padx=22, pady=(16, 0))
-    tk.Label(win, text=why, font=('Segoe UI', 9), fg=MUTED, bg='white').pack(anchor='w', padx=22, pady=(2, 8))
-    var, err, ok = tk.StringVar(), tk.StringVar(), [False]
-    ent = ttk.Entry(win, textvariable=var, show='*', width=30, font=('Segoe UI', 11)); ent.pack(padx=22)
-    tk.Label(win, textvariable=err, font=('Segoe UI', 9), fg=ERROR_RED, bg='white').pack(anchor='w', padx=22, pady=(4, 0))
-
-    def submit(_e=None):
-        if check_password(var.get()): PW_FAIL['n'] = 0; ok[0] = True; win.destroy(); return
-        var.set(''); _wrong(win, err)
-
-    bf = tk.Frame(win, bg='white'); bf.pack(anchor='e', padx=22, pady=14)
-    ttk.Button(bf, text='OK', style='Primary.TButton', command=submit).pack(side='left'); ttk.Button(bf, text='Exit' if login else 'Cancel', command=win.destroy).pack(side='left', padx=(8, 0))
-    if login: ttk.Button(bf, text='Reset password', command=lambda: (reset_password(win), win.grab_set(), ent.focus_set())).pack(side='left', padx=(8, 0))
-    win.bind('<Return>', submit); win.bind('<Escape>', lambda _e: win.destroy())
-    _center(win, parent); win.grab_set(); ent.focus_set(); root.wait_window(win)
-    return ok[0]
+    """Password protection removed: every action that used to need a password is now allowed straight away."""
+    return True
 
 
 def reset_password(parent=None):
@@ -1784,7 +1765,6 @@ tk.Label(tb, text='Servis Tyres  |  UFace 800 / 900 enrollment transfer, backup 
 pill = tk.Label(hd, text='\u25cf  STOPPED', font=('Segoe UI', 10, 'bold'), fg=INK, bg='#eeeeee', padx=16, pady=6); pill.pack(side='right', padx=18)
 ttk.Button(hd, text='Exit', style='Primary.TButton', command=lambda: exit_app()).pack(side='right', padx=(0, 4))
 edit_btn = ttk.Button(hd, text='Unlock to edit', command=lambda: toggle_edit()); edit_btn.pack(side='right', padx=(0, 4))
-ttk.Button(hd, text='Reset password', command=lambda: reset_password(root)).pack(side='right', padx=(0, 4))
 tk.Frame(root, bg=PRIMARY, height=4).pack(fill='x')
 
 nb = ttk.Notebook(root); nb.pack(fill='both', expand=True, padx=8, pady=(4, 4))
