@@ -2069,9 +2069,11 @@ def mail_test_worker(mailbox, n, save):
     """Runs in its own thread (Outlook = COM, so the thread needs CoInitialize). Returns the report as one text."""
     out = []
     try:
-        import pythoncom, win32timezone                                              # win32timezone: pywin32 needs it to read mail dates (also makes the exe builder include it)
+        import pythoncom
         from win32com.client import Dispatch
     except ImportError: return 'pywin32 is not installed on this PC (needed for Outlook). Install it:  pip install pywin32'
+    try: import win32timezone                                                        # only needed to read the mail dates; if it is missing the dates show "(date n/a)" and everything else works
+    except ImportError: pass
     pythoncom.CoInitialize()
     try:
         ns = Dispatch('Outlook.Application').GetNamespace('MAPI')
@@ -2118,9 +2120,11 @@ def mail_test_worker(mailbox, n, save):
 def reply_find_worker(mailbox):
     """Finds the newest UNREAD mail (nothing is changed yet). Result goes to mt_res as ('confirm', info) or text."""
     try:
-        import pythoncom, win32timezone
+        import pythoncom
         from win32com.client import Dispatch
     except ImportError: return 'pywin32 is not installed on this PC (needed for Outlook). Install it:  pip install pywin32'
+    try: import win32timezone                                                        # only needed to read the mail dates; if it is missing the dates show "(date n/a)" and everything else works
+    except ImportError: pass
     pythoncom.CoInitialize()
     try:
         ns, out = Dispatch('Outlook.Application').GetNamespace('MAPI'), []
@@ -2143,9 +2147,11 @@ def reply_find_worker(mailbox):
 def reply_send_worker(entry_id):
     """Replies "OK" to the sender only (Reply, not Reply All) and marks the mail as read so it is never answered twice."""
     try:
-        import pythoncom, win32timezone
+        import pythoncom
         from win32com.client import Dispatch
     except ImportError: return 'pywin32 is not installed on this PC.'
+    try: import win32timezone                                                        # only needed to read the mail dates; if it is missing the dates show "(date n/a)" and everything else works
+    except ImportError: pass
     pythoncom.CoInitialize()
     try:
         ns = Dispatch('Outlook.Application').GetNamespace('MAPI'); m = ns.GetItemFromID(entry_id)
