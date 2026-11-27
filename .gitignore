@@ -1,0 +1,10 @@
+config.json
+snapshot.json
+access.dat
+employee_list.dat
+*.exe
+build/
+dist/
+__pycache__/
+*.spec
+site/
