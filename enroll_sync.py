@@ -1571,7 +1571,8 @@ def run_restore(people, tgts, overwrite, label):
 
 
 # ---------------------------------------------------------------- window
-RED, RED_D, INK, MUTED, LINE, BG, GREEN = '#c8000f', '#a3040c', '#1a1a1a', '#6b6b6b', '#e3e3e3', '#ffffff', '#1a7f37'
+PRIMARY, PRIMARY_D, INK, MUTED, LINE, BG, GREEN = '#1565c0', '#0d47a1', '#1a1a1a', '#6b6b6b', '#e3e3e3', '#ffffff', '#1a7f37'  # PRIMARY = theme accent (was red, now blue)
+ERROR_RED = '#c8000f'  # kept only for error / offline status text - a status colour, not a theme colour
 FN, FB = ('Segoe UI', 10), ('Segoe UI', 10, 'bold')
 root = tk.Tk(); root.withdraw(); root.title('Enroll Sync - Servis Tyres'); root.configure(bg=BG)
 try: logo = tk.PhotoImage(data=LOGO_B64); root.iconphoto(True, logo)
@@ -1587,17 +1588,17 @@ def setup_style():
     s.configure('.', font=FN, background=BG, foreground=INK, focuscolor=BG)
     s.configure('TNotebook', background=BG, borderwidth=0, bordercolor=BG, lightcolor=BG, darkcolor=BG, tabmargins=(14, 8, 14, 0))
     s.configure('TNotebook.Tab', font=('Segoe UI', 11, 'bold'), padding=(26, 10), background='#f1f1f1', foreground=MUTED, bordercolor=BG, lightcolor=BG, darkcolor=BG)
-    s.map('TNotebook.Tab', background=[('selected', RED), ('active', '#e2e2e2')], foreground=[('selected', 'white')], bordercolor=[('selected', RED)], lightcolor=[('selected', RED)], darkcolor=[('selected', RED)], expand=[('selected', (0, 0, 0, 0))])
+    s.map('TNotebook.Tab', background=[('selected', PRIMARY), ('active', '#e2e2e2')], foreground=[('selected', 'white')], bordercolor=[('selected', PRIMARY)], lightcolor=[('selected', PRIMARY)], darkcolor=[('selected', PRIMARY)], expand=[('selected', (0, 0, 0, 0))])
     s.configure('TButton', font=FB, padding=(14, 7), background='#f2f2f2', foreground='#111111', bordercolor='#d0d0d0', lightcolor='#f2f2f2', darkcolor='#f2f2f2', relief='flat', focusthickness=0)
     s.map('TButton', background=[('pressed', '#d8d8d8'), ('active', '#e2e2e2')], foreground=[('disabled', '#a8a8a8')])
-    s.configure('Primary.TButton', background=RED, foreground='white', bordercolor=RED, lightcolor=RED, darkcolor=RED)
-    s.map('Primary.TButton', background=[('pressed', '#82030a'), ('active', RED_D)])
-    s.configure('Ghost.TButton', padding=(6, 3), foreground=RED)
+    s.configure('Primary.TButton', background=PRIMARY, foreground='white', bordercolor=PRIMARY, lightcolor=PRIMARY, darkcolor=PRIMARY)
+    s.map('Primary.TButton', background=[('pressed', '#0a3d91'), ('active', PRIMARY_D)])
+    s.configure('Ghost.TButton', padding=(6, 3), foreground=PRIMARY)
     for w in ('TEntry', 'TCombobox'):
-        s.configure(w, padding=(7, 5), fieldbackground='white', bordercolor=LINE, lightcolor=LINE, darkcolor=LINE, insertcolor=RED)
-        s.map(w, bordercolor=[('focus', RED)], lightcolor=[('focus', RED)], darkcolor=[('focus', RED)])
+        s.configure(w, padding=(7, 5), fieldbackground='white', bordercolor=LINE, lightcolor=LINE, darkcolor=LINE, insertcolor=PRIMARY)
+        s.map(w, bordercolor=[('focus', PRIMARY)], lightcolor=[('focus', PRIMARY)], darkcolor=[('focus', PRIMARY)])
     s.configure('Card.TCheckbutton', background='white', foreground=INK, font=FN, indicatorbackground='white', indicatorforeground=INK, focuscolor='white', indicatorsize=17, indicatormargin=(0, 0, 8, 0))
-    s.map('Card.TCheckbutton', background=[('active', 'white')], indicatorbackground=[('selected', RED), ('!selected', 'white')], indicatorforeground=[('selected', 'white')])
+    s.map('Card.TCheckbutton', background=[('active', 'white')], indicatorbackground=[('selected', PRIMARY), ('!selected', 'white')], indicatorforeground=[('selected', 'white')])
     s.configure('Treeview', rowheight=24, fieldbackground='white', background='white', bordercolor=LINE, font=('Segoe UI', 9))
     s.configure('Treeview.Heading', font=FB, background='#f1f1f1', foreground=INK, relief='flat', padding=(6, 5))
     s.map('Treeview', background=[('selected', '#fde3e5')], foreground=[('selected', INK)])
@@ -1679,7 +1680,7 @@ def ask_password(why='This action', login=False):
     tk.Label(win, text=why, font=('Segoe UI', 9), fg=MUTED, bg='white').pack(anchor='w', padx=22, pady=(2, 8))
     var, err, ok = tk.StringVar(), tk.StringVar(), [False]
     ent = ttk.Entry(win, textvariable=var, show='*', width=30, font=('Segoe UI', 11)); ent.pack(padx=22)
-    tk.Label(win, textvariable=err, font=('Segoe UI', 9), fg=RED, bg='white').pack(anchor='w', padx=22, pady=(4, 0))
+    tk.Label(win, textvariable=err, font=('Segoe UI', 9), fg=ERROR_RED, bg='white').pack(anchor='w', padx=22, pady=(4, 0))
 
     def submit(_e=None):
         if check_password(var.get()): PW_FAIL['n'] = 0; ok[0] = True; win.destroy(); return
@@ -1701,7 +1702,7 @@ def reset_password(parent=None):
     for text, var in (('Reset key', vk), ('New password  (at least 6 characters)', vn), ('Confirm new password', vc)):
         tk.Label(win, text=text, font=('Segoe UI', 9), fg=MUTED, bg='white').pack(anchor='w', padx=22)
         e = ttk.Entry(win, textvariable=var, show='*', width=30, font=('Segoe UI', 11)); e.pack(padx=22, pady=(0, 6)); first = first or e
-    tk.Label(win, textvariable=err, font=('Segoe UI', 9), fg=RED, bg='white').pack(anchor='w', padx=22)
+    tk.Label(win, textvariable=err, font=('Segoe UI', 9), fg=ERROR_RED, bg='white').pack(anchor='w', padx=22)
 
     def go(_e=None):
         if not check_master(vk.get()): vk.set(''); _wrong(win, err); return
@@ -1784,7 +1785,7 @@ pill = tk.Label(hd, text='\u25cf  STOPPED', font=('Segoe UI', 10, 'bold'), fg=IN
 ttk.Button(hd, text='Exit', style='Primary.TButton', command=lambda: exit_app()).pack(side='right', padx=(0, 4))
 edit_btn = ttk.Button(hd, text='Unlock to edit', command=lambda: toggle_edit()); edit_btn.pack(side='right', padx=(0, 4))
 ttk.Button(hd, text='Reset password', command=lambda: reset_password(root)).pack(side='right', padx=(0, 4))
-tk.Frame(root, bg=RED, height=4).pack(fill='x')
+tk.Frame(root, bg=PRIMARY, height=4).pack(fill='x')
 
 nb = ttk.Notebook(root); nb.pack(fill='both', expand=True, padx=8, pady=(4, 4))
 tab_dash, tab_conn, tab_rep, tab_mail = (tk.Frame(nb, bg=BG) for _ in range(4))
@@ -2379,7 +2380,7 @@ def conn_text(ip):
     ms = MSTAT.get(ip) if ip else None
     if not ip: return '-', MUTED
     if not ms or ms['online'] is None: return '\u25cb Checking...', MUTED
-    return ('\u25cf Connected', GREEN) if ms['online'] else ('\u25cf Offline', RED)
+    return ('\u25cf Connected', GREEN) if ms['online'] else ('\u25cf Offline', ERROR_RED)
 
 
 tick = [0]
@@ -2396,7 +2397,7 @@ def poll():
         ip = r['ip'].get().strip(); t, c = conn_text(ip); r['st'].config(text=t, fg=c); r['last'].config(text=(MSTAT.get(ip) or {}).get('last', ''))
         for lb_, v_ in zip(r['cnt'], info_vals(ip)): lb_.config(text=v_)
     run = bool(auto_t[0] and auto_t[0].is_alive() and not STOP.is_set())
-    pill.config(text='\u25cf  RUNNING' if run else '\u25cf  STOPPED', bg=RED if run else '#eeeeee', fg='white' if run else INK)
+    pill.config(text='\u25cf  RUNNING' if run else '\u25cf  STOPPED', bg=PRIMARY if run else '#eeeeee', fg='white' if run else INK)
     list_status.set(f'{LIST["result"]}\nLast update: {LIST["time"]}' + (f'   |   next download {datetime.fromtimestamp(LIST["next"]):%H:%M}' if LIST['next'] > time.time() else '') + f'   |   {LIST["cols"] or "columns not detected yet"}'
                     + (f'\nRegister saved: {REG["file"]}' if REG['file'] else ''))
     sig = (LIST['time'], date.today(), LIST['result'])
