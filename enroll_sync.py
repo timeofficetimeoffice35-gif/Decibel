@@ -1771,36 +1771,251 @@ def download_kiosk_report(kind, url, ses):
     return body, ext, period
 
 
-def check_report(raw, kind):
-    """The first rows must hold the report's header and data, else ValueError (a bad download never replaces the good file)."""
-    if raw[:2] == b'PK':
-        import openpyxl
-        wb = openpyxl.load_workbook(io.BytesIO(raw), read_only=True, data_only=True)
-        ws = wb.worksheets[0]; ws.reset_dimensions()
-        rows = []
-        for r in ws.iter_rows(values_only=True):
-            rows.append(list(r))
-            if len(rows) >= 400: break
-        wb.close()
-    elif raw[:4] == b'\xd0\xcf\x11\xe0':
-        rows = read_sheets(raw)[0][:400]
-    else:
-        head = raw[:4 << 20]
-        enc = 'utf-16' if head[:2] in (b'\xff\xfe', b'\xfe\xff') else 'utf-8-sig'
-        text = head.decode(enc, 'replace')
-        if '<table' in text.lower():
-            h = _Html(); h.feed(text); rows = h.rows[:400]
+# ---- the Slip Kiosk's report reader (HTML-table .xls, .xlsx, .csv, old .xls)
+_ROW = re.compile(r'<tr[^>]*>(.*?)</tr>', re.S | re.I)
+_CELL = re.compile(r'<t[dh][^>]*>(.*?)</t[dh]>', re.S | re.I)
+_TAG = re.compile(r'<[^>]+>')
+
+
+def _enc(head):
+    return 'utf-16' if head[:2] in (b'\xff\xfe', b'\xfe\xff') else 'utf-8-sig'
+
+
+def html_rows(path, enc='utf-8-sig'):
+    """Stream the rows of an HTML-table '.xls' export (e.g. Decibel reports) as lists of cell text."""
+    buf, first = '', True
+    with open(path, encoding=enc, errors='replace') as f:
+        while True:
+            chunk = f.read(4 << 20)
+            if not chunk:
+                break
+            if first and re.search(r'<frameset|Excel Workbook Frameset', chunk[:20000], re.I):
+                raise ValueError('web-page style .xls (needs its _files folder): open it in Excel and save as .xlsx')
+            first, buf = False, buf + chunk
+            cut = buf.lower().rfind('</tr>')
+            if cut < 0:
+                continue
+            part, buf = buf[:cut + 5], buf[cut + 5:]
+            for m in _ROW.finditer(part):
+                yield [htmllib.unescape(_TAG.sub('', c)).replace('\xa0', ' ').strip() for c in _CELL.findall(m.group(1))]
+
+
+def csv_rows(path, enc='utf-8-sig'):
+    try:
+        with open(path, encoding=enc) as f:
+            sample = f.read(1 << 16)
+    except UnicodeDecodeError:
+        enc = 'cp1252'
+        with open(path, encoding=enc, errors='replace') as f:
+            sample = f.read(1 << 16)
+    first = sample.split('\n', 1)[0]
+    delim = max(',;\t|', key=lambda d: first.count(d))
+    if first.count(delim) == 0:
+        delim = ','
+    with open(path, encoding=enc, errors='replace', newline='') as f:
+        for r in csv.reader(f, delimiter=delim):
+            yield [c.strip() for c in r]
+
+
+_DATE_BUILTIN = set(range(14, 23)) | set(range(27, 37)) | set(range(45, 48)) | set(range(50, 59))
+_EPOCH = datetime(1899, 12, 30)
+
+
+def _is_date_fmt(code):
+    code = re.sub(r'"[^"]*"|\[[^\]]*\]|\\.|_.|\*.', '', code)
+    return bool(re.search(r'[ymdhs]', code, re.I))
+
+
+def _serial(v):
+    """Excel date/time number -> text: 2026-11-05 | 07:45:00 | 2026-11-05 07:45:00."""
+    r = _sercache.get(v)
+    if r is None:
+        r = _sercache[v] = _serial_calc(v)
+    return r
+
+
+def _serial_calc(v):
+    try:
+        x = float(v)
+        dt = _EPOCH + timedelta(seconds=round(x * 86400))
+    except Exception:
+        return v
+    if x < 1:
+        return dt.strftime('%H:%M:%S')
+    return dt.strftime('%Y-%m-%d') if x == int(x) else dt.strftime('%Y-%m-%d %H:%M:%S')
+
+
+def _col_index(ref):
+    n = 0
+    for ch in ref:
+        if ch.isalpha():
+            n = n * 26 + ord(ch.upper()) - 64
         else:
-            first = text.split('\n', 1)[0]
-            rows = list(csv.reader(io.StringIO(text[:200000]), delimiter=max(',;\t|', key=first.count)))[:400]
-    need = WH_NEED if kind == 'WH' else ('emp id',)
-    for i, r in enumerate(rows[:121]):
-        h = [' '.join(str(c if c is not None else '').split()).lower() for c in r]
-        if all(x in h for x in need):
-            j = h.index('emp id')
-            if any(len(x) > j and re.search(r'\d', str(x[j] or '')) for x in rows[i + 1:]): return
-            raise ValueError(f'no data rows found in the {kind} report')
-    raise ValueError(f'the file received is not a {kind} report (header row not found)')
+            break
+    return n - 1
+
+
+_CELL_X = re.compile(r'<c r="([A-Z]+)\d+"([^>]*?)(?:/>|>(?:<f\b[^>]*/>|<f\b[^>]*>.*?</f>)?(?:<v>([^<]*)</v>|<is>(.*?)</is>)?</c>)', re.S)
+_A_T, _A_S = re.compile(r'\bt="(\w+)"'), re.compile(r'\bs="(\d+)"')
+_T = re.compile(r'<t\b[^>]*>(.*?)</t>', re.S)
+_colcache, _sercache = {}, {}
+
+
+def xlsx_rows(path):
+    """Fast streaming reader for .xlsx / .xlsm (first sheet). Dates and times come out as text."""
+    import zipfile, codecs
+    z = zipfile.ZipFile(path)
+    names = set(z.namelist())
+    ss = []
+    if 'xl/sharedStrings.xml' in names:
+        data = re.sub(r'<si\s*/>', '<si></si>', z.read('xl/sharedStrings.xml').decode('utf-8', 'replace'))
+        for m in re.finditer(r'<si\b[^>]*>(.*?)</si>', data, re.S):
+            ss.append(htmllib.unescape(''.join(_T.findall(re.sub(r'<rPh\b.*?</rPh>', '', m.group(1), flags=re.S)))).strip())
+        del data
+    isdate = []                                                    # per cell style: is it a date / time format?
+    if 'xl/styles.xml' in names:
+        st = z.read('xl/styles.xml').decode('utf-8', 'replace')
+        custom = {}
+        for tag in re.findall(r'<numFmt\b[^>]*>', st):
+            i, c = re.search(r'numFmtId="(\d+)"', tag), re.search(r'formatCode="([^"]*)"', tag)
+            if i and c:
+                custom[int(i.group(1))] = htmllib.unescape(c.group(1))
+        blk = re.search(r'<cellXfs\b[^>]*>(.*?)</cellXfs>', st, re.S)
+        for tag in re.findall(r'<xf\b[^>]*>', blk.group(1) if blk else ''):
+            m = re.search(r'numFmtId="(\d+)"', tag)
+            n = int(m.group(1)) if m else 0
+            isdate.append(n in _DATE_BUILTIN or (n in custom and _is_date_fmt(custom[n])))
+    sheet = None
+    try:
+        rid = re.search(r'<sheet\b[^>]*\br:id="([^"]+)"', z.read('xl/workbook.xml').decode('utf-8', 'replace')).group(1)
+        for tag in re.findall(r'<Relationship\b[^>]*>', z.read('xl/_rels/workbook.xml.rels').decode('utf-8', 'replace')):
+            if f'Id="{rid}"' in tag:
+                tgt = re.search(r'Target="([^"]+)"', tag).group(1)
+                sheet = tgt.lstrip('/') if tgt.startswith('/') else 'xl/' + tgt
+    except Exception:
+        sheet = None
+    if sheet not in names:
+        sheets = sorted((n for n in names if re.match(r'xl/worksheets/sheet\d+\.xml$', n)), key=lambda n: int(re.search(r'(\d+)\.xml', n).group(1)))
+        if not sheets:
+            raise ValueError('no worksheet found in this .xlsx file')
+        sheet = sheets[0]
+    dec, buf, acache = codecs.getincrementaldecoder('utf-8')('replace'), '', {}
+    with z.open(sheet) as f:
+        while True:
+            raw = f.read(4 << 20)
+            buf += dec.decode(raw, final=not raw)
+            cut = buf.rfind('</row>')
+            if not raw or cut >= 0:
+                part, buf = (buf, '') if not raw else (buf[:cut + 6], buf[cut + 6:])
+                for rm in re.finditer(r'<row\b[^>]*?(?<!/)>(.*?)</row>', part, re.S):
+                    got, top = [], -1
+                    for col, attrs, v, inl in _CELL_X.findall(rm.group(1)):
+                        if not v and not inl:
+                            continue
+                        k = acache.get(attrs)
+                        if k is None:
+                            t, st = _A_T.search(attrs), _A_S.search(attrs)
+                            si = int(st.group(1)) if st else 0
+                            k = acache[attrs] = (t.group(1) if t else 'n', bool(isdate[si]) if si < len(isdate) else False)
+                        t, dflag = k
+                        if t == 's':
+                            val = ss[int(v)] if v.isdigit() and int(v) < len(ss) else ''
+                        elif t == 'inlineStr' or (inl and not v):
+                            val = htmllib.unescape(''.join(_T.findall(inl))).strip()
+                        elif t == 'e':
+                            continue
+                        elif t == 'str':
+                            val = htmllib.unescape(v).strip()
+                        elif t == 'b':
+                            val = 'TRUE' if v == '1' else 'FALSE'
+                        elif dflag:
+                            val = _serial(v)
+                        else:
+                            val = v
+                        c = _colcache.get(col)
+                        if c is None:
+                            c = _colcache[col] = _col_index(col)
+                        got.append((c, val))
+                        if c > top:
+                            top = c
+                    if top >= 0:
+                        row = [''] * (top + 1)
+                        for c, val in got:
+                            row[c] = val
+                        yield row
+            if not raw:
+                break
+
+
+def xls_rows(path):
+    """Old binary .xls (needs the xlrd library)."""
+    try:
+        import xlrd
+    except ImportError:
+        raise ValueError('old binary .xls needs the xlrd library: open the file in Excel and save as .xlsx (or .csv)')
+    book = xlrd.open_workbook(path, on_demand=True)
+    sh = book.sheet_by_index(0)
+    for i in range(sh.nrows):
+        row = []
+        for c in sh.row(i):
+            if c.ctype == xlrd.XL_CELL_DATE:
+                row.append(_serial(c.value))
+            elif c.ctype == xlrd.XL_CELL_NUMBER:
+                row.append(str(int(c.value)) if c.value == int(c.value) else repr(c.value))
+            elif c.ctype in (xlrd.XL_CELL_EMPTY, xlrd.XL_CELL_BLANK, xlrd.XL_CELL_ERROR):
+                row.append('')
+            else:
+                row.append(str(c.value).strip())
+        yield row
+
+
+def iter_rows(path):
+    """Look at what is really inside the file (not at its extension) and read it."""
+    with open(path, 'rb') as f:
+        head = f.read(4096)
+    if head[:2] == b'PK':
+        return xlsx_rows(path)
+    if head[:4] == b'\xd0\xcf\x11\xe0':
+        return xls_rows(path)
+    enc = _enc(head)
+    probe = head.decode(enc if enc == 'utf-16' else 'utf-8', 'ignore').lstrip('\ufeff \t\r\n\x00').lower()
+    if probe.startswith(('<html', '<!doctype', '<table', '<?xml', '<meta', '<head', '<body')) or '<table' in probe[:3000]:
+        return html_rows(path, enc)
+    return csv_rows(path, enc)
+
+
+def check_report(raw, kind):
+    """The first rows (read with the Slip Kiosk's reader) must hold the report's header and data, else ValueError (a bad download never replaces the good file).
+    A refused file is kept in the settings folder as rejected_WH / rejected_LB, and the message says what was in it."""
+    ext = '.xlsx' if raw[:2] == b'PK' else '.xls'
+    fd, tmp = tempfile.mkstemp(suffix=ext); rows = []
+    try:
+        with os.fdopen(fd, 'wb') as f: f.write(raw)
+        need = WH_NEED if kind == 'WH' else ('emp id',)
+        try:
+            col, start = None, 0
+            reader = iter_rows(tmp)
+            try:
+                for i, r in enumerate(reader):
+                    if len(rows) < 3 and any(str(c).strip() for c in r): rows.append(' | '.join(str(c).strip() for c in r if str(c).strip()))
+                    if col is None:
+                        h = [' '.join(str(c).split()).lower() for c in r]
+                        if all(x in h for x in need): col, start = h.index('emp id'), i
+                        elif i >= 120: break
+                    elif len(r) > col and re.search(r'\d', str(r[col])): return
+                    elif i - start > 400: break
+            finally: reader.close()
+            why = f'no data rows found in the {kind} report' if col is not None else f'the file received is not a {kind} report (header row not found)'
+        except Exception as e: why = f'the {kind} file could not be read ({e})'
+    finally:
+        try: os.remove(tmp)
+        except OSError: pass
+    seen = ' // '.join(rows) or _dc_plain(raw[:200000].decode('utf-8', 'replace'))
+    keep = os.path.join(APP, f'rejected_{kind}{ext}')
+    try:
+        with open(keep, 'wb') as f: f.write(raw)
+    except OSError: pass
+    raise ValueError(f'{why}. {len(raw) // 1024} KB received, saved as {os.path.basename(keep)} in the EnrollSync settings folder. It starts with: {seen[:220] or "(nothing readable)"}')
 
 
 def save_report(kind, raw, ext):
@@ -1819,13 +2034,17 @@ def save_report(kind, raw, ext):
     return path
 
 
+RUN = {}                                    # kind -> {'state': 'run' | 'ok' | 'fail', 'note'}: the last attempt of this run of the program
+
+
 def run_report(kind, manual=False, ses=None):
     """Download one report now (EMP = employee list, WH, LB). Returns the status text. Called by the buttons and by the timer."""
+    RUN[kind] = {'state': 'run', 'note': 'Downloading ...'}; good = False
     who = (cfg.get('dc_user', ''), cfg.get('dc_pass', ''))
     try:
         if kind == 'EMP':
             if not cfg['list_url'].strip(): msg = 'No link'
-            else: refresh_list(cfg, manual=manual); msg = f'{datetime.now():%d %b %H:%M}  {LIST["result"]}'
+            else: good = refresh_list(cfg, manual=manual); msg = f'{datetime.now():%d %b %H:%M}  {LIST["result"]}'
         else:
             url = ((cfg.get('wh_url') if kind == 'WH' else cfg.get('lb_url')) or '').strip()
             if not url: msg = 'No link'
@@ -1843,10 +2062,12 @@ def run_report(kind, manual=False, ses=None):
                     ext = '.xlsx' if raw[:2] == b'PK' else ('.csv' if raw[:1] not in (b'<', b'\xd0') and b',' in raw[:400] and b'<' not in raw[:50] else '.xls')
                 check_report(raw, kind)
                 path = save_report(kind, raw, ext)
+                good = True
                 msg = f'Saved {datetime.now():%d %b %H:%M}: {os.path.basename(path)} ({len(raw) // 1024} KB)' + (f'  [{period}]' if period else ''); log(f'{kind} report saved: {path}')
     except Exception as e:
         if isinstance(e, LoginFailed): LIST['refused'] = who
         msg = f'FAILED {datetime.now():%d %b %H:%M}: {e}'; log(f'{kind} report download failed: {e}')
+    RUN[kind] = {'state': 'ok' if good else 'fail', 'note': msg}
     vstat[kind].set(msg); return msg
 
 
@@ -2312,10 +2533,59 @@ ttk.Button(eb, text='Send test e-mail', command=lambda: save() and threading.Thr
 ttk.Button(eb, text='Send daily report now', command=lambda: save() and threading.Thread(target=send_daily, daemon=True).start()).pack(side='left')
 mstat = tk.StringVar(); tk.Label(bm, textvariable=mstat, bg=BG, fg=INK, font=FN).pack(anchor='w', padx=14)
 
+# ---- Status Board (bottom of every tab): when Employee list / WH / LB were last updated + tick / cross + the reason
+BOARD_ROWS = (('WH', 'Work Hour Report'), ('LB', 'Leave Balance Report'), ('EMP', 'Employee List'))
+
+
+def report_file(kind):
+    """The saved file of a report, or None."""
+    if kind == 'EMP': return LIST_FILE if os.path.isfile(LIST_FILE) else None
+    d = rep_dir.get().strip() or REP_DIR_DEFAULT
+    found = [os.path.join(d, REPORT_NAMES[kind] + e) for e in REPORT_EXT]
+    found = [p for p in found if os.path.isfile(p)]
+    return max(found, key=os.path.getmtime) if found else None
+
+
+def status_row(kind):
+    """-> (last updated, mark, colour, note). Tick = the last attempt worked (or none yet in this run) and the saved file is not too old."""
+    run = RUN.get(kind) or {}
+    try:
+        p = report_file(kind); mt = os.path.getmtime(p) if p else None
+    except OSError: mt = None
+    when = f'{datetime.fromtimestamp(mt):%d %b %Y %H:%M}' if mt else '-'
+    if run.get('state') == 'run': return when, '⏳', MUTED, 'Downloading ...'
+    if run.get('state') == 'fail': return when, '❌', ERROR_RED, run['note'] + ('  (the older file stays in use)' if mt else '')
+    if not mt: return when, '❌', ERROR_RED, 'Not downloaded yet'
+    limit = max(1, int(cfg.get('rep_min') or 60)) * 2 + 2
+    if cfg.get('rep_auto') and (time.time() - mt) / 60 > limit: return when, '❌', ERROR_RED, f'Old: not updated for more than {limit} minutes'
+    return when, '✔', GREEN, 'Updated'
+
+
+bd_o, bd_b = make_card(root, None, px=12, py=6)
+tk.Label(bd_b, text='Status Board', font=FB, fg=INK, bg='white').grid(row=0, column=0, sticky='w', padx=(0, 18))
+for _c, _t in enumerate(('Last updated', 'Status', 'Details'), 1): tk.Label(bd_b, text=_t, font=('Segoe UI', 9), fg=MUTED, bg='white').grid(row=0, column=_c, sticky='w', padx=(0, 18))
+bd_b.columnconfigure(3, weight=1)
+BOARD = {}
+for _r, (_k, _n) in enumerate(BOARD_ROWS, 1):
+    tk.Label(bd_b, text=_n, font=FN, fg=INK, bg='white').grid(row=_r, column=0, sticky='w', padx=(0, 18))
+    _t = tk.Label(bd_b, text='-', font=FN, fg=INK, bg='white', width=18, anchor='w'); _t.grid(row=_r, column=1, sticky='w', padx=(0, 18))
+    _m = tk.Label(bd_b, text='❌', font=('Segoe UI Symbol', 11), fg=ERROR_RED, bg='white'); _m.grid(row=_r, column=2, padx=(0, 18))
+    _d = tk.Label(bd_b, text='', font=('Segoe UI', 9), fg=MUTED, bg='white', anchor='w', justify='left', width=1); _d.grid(row=_r, column=3, sticky='ew')      # width=1: a long reason never widens the window, it wraps
+    _d.bind('<Configure>', lambda e: e.widget.config(wraplength=max(100, e.width - 6)))
+    BOARD[_k] = (_t, _m, _d)
+
+
+def board_update():
+    for k, (t, m, d) in BOARD.items():
+        when, mark, col, text = status_row(k)
+        t.config(text=when); m.config(text=mark, fg=col); d.config(text=' '.join(text.split()), fg=col if col == ERROR_RED else MUTED)
+
+
 # ---- live log (under every tab)
 lo_o, lo_b = make_card(root, None, px=8, py=6)
-box = tk.Text(lo_b, height=3, font=('Consolas', 9), bg='#111111', fg='#f2f2f2', relief='flat', wrap='word', bd=0, padx=8, pady=6); box.pack(fill='both', expand=True)
-lo_o.pack(side='bottom', fill='x', padx=12, pady=(0, 10), before=nb)
+box = tk.Text(lo_b, height=2, font=('Consolas', 9), bg='#111111', fg='#f2f2f2', relief='flat', wrap='word', bd=0, padx=8, pady=6); box.pack(fill='both', expand=True)
+bd_o.pack(side='bottom', fill='x', padx=12, pady=(0, 8), before=nb)                    # packed first = at the very bottom
+lo_o.pack(side='bottom', fill='x', padx=12, pady=(0, 6), before=nb)
 
 
 def info_vals(ip):
@@ -2344,6 +2614,7 @@ def poll():
     run = bool(auto_t[0] and auto_t[0].is_alive() and not STOP.is_set())
     pill.config(text='\u25cf  RUNNING' if run else '\u25cf  STOPPED', bg=PRIMARY if run else '#eeeeee', fg='white' if run else INK)
     rep_timer_update(); dash_drain(); dash_state_update()
+    if tick[0] % 4 == 1: board_update()
     root.after(500, poll)
 
 
