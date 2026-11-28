@@ -1849,7 +1849,7 @@ G = {'box': {}, 'counts': {'leave': 0, 'roster': 0, 'delete': 0, 'reply': 0}, 's
 
 
 def dash_layout(w, h):
-    bw = max(150, min(w * 0.28, 205)); bh = bw * 0.60; lid = bw * 0.36; top1 = lid + 52; top2 = top1 + bh + 100
+    bw = max(150, min(w * 0.28, 205)); bh = bw * 0.60; lid = bw * 0.30; top1 = lid + 20; top2 = top1 + bh + 96
     cl = lambda x: max(bw / 2 + 8, min(w - bw / 2 - 8, x))
     G['box'] = {'leave': {'cx': cl(w * 0.25), 'top': top1}, 'roster': {'cx': cl(w * 0.72), 'top': top1}, 'delete': {'cx': cl(w * 0.46), 'top': top2},
                 'reply': {'cx': cl(w * 0.76), 'top': max(top2, h - bh - 24)}}
@@ -1917,7 +1917,7 @@ def _fx_tick():
     try:
         if G['jobs'] and G['box']:
             now = time.time(); CV.delete('fx'); S, fly, redraw, keep = {}, [], False, []
-            rb = G['box']['reply']; rslot = (rb['cx'], rb['top'] - 58)
+            rb = G['box']['reply']; rslot = (rb['cx'], rb['top'] - 50)
 
             def st(k): return S.setdefault(k, {'theta': 0.0, 'envs': [], 'glow': 0.0, 'ring': []})
 
@@ -1934,7 +1934,7 @@ def _fx_tick():
                     G['status'][k] = 'Idle' if k != 'reply' else G['status'][k]; G['status']['reply'] = 'Last reply ' + datetime.now().strftime('%H:%M:%S'); redraw = True; continue
                 keep.append(j)
                 if k != 'reply':
-                    b = G['box'][k]; slot = (b['cx'], b['top'] - 58); s = st(k); inside = b['top'] + 16
+                    b = G['box'][k]; slot = (b['cx'], b['top'] - 50); s = st(k); inside = b['top'] + 16
                     if e >= A3 and j['stage'] < 1: j['stage'] = 1; G['status'][k] = 'Processing ...'; redraw = True
                     if e >= A4 and j['stage'] < 2: j['stage'] = 2; G['status'][k] = 'Done ' + datetime.now().strftime('%H:%M:%S'); redraw = True
                     if e < A1:                                                           # 1) the mail flies from Unread Mails (left) to the box, the lid opens
