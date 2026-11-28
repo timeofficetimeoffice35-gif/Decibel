@@ -1658,7 +1658,7 @@ def mt_poll():
             mt_st.set('Sending ...'); threading.Thread(target=lambda: mt_res.put(reply_send_worker(i['id'])), daemon=True).start()
         else: mt_st.set('Cancelled - nothing was sent.'); mt_run.config(state='normal'); mt_rep.config(state='normal')
     elif r is not None:
-        if isinstance(r, str) and r.startswith('Reply "OK" sent'): dash_fire('reply')                    # a reply was really sent -> light effect in Email Replies
+        if isinstance(r, str) and r.startswith('Reply "OK" sent'): dash_fire('reply')                    # a reply was really sent -> the mail goes into the Email Replies box
         mt_text.delete('1.0', 'end'); mt_text.insert('end', r); mt_run.config(state='normal'); mt_rep.config(state='normal'); mt_st.set('Done.')
     root.after(300, mt_poll)
 
@@ -1780,21 +1780,19 @@ def rep_timer_update():
     else: rep_timer_txt.set('Automatic update is switched off')
 
 
-# ================================================================ Dashboard tab: Mail Automation Control Center (READ ONLY - nothing is deleted, moved, answered or marked as read by the dashboard itself)
+# ================================================================ Dashboard tab: live mails of the Outlook mailbox (READ ONLY - nothing is deleted, moved, answered or marked as read by the dashboard itself)
 import math
 LEAVE_WORDS = ('leave', 'absent', 'chutti', 'lwp', 'sick', 'half day', 'casual', 'annual', 'medical')         # a mail with one of these words (subject / start of text) = Leave Posting
 DELETE_WORDS = ('cancel', 'delete', 'revoke', 'withdraw', 'remove leave')                                      # ... with one of these words in the subject = Leave Deletion
 ROSTER_WORDS = ('roster', 'rooster', 'duty chart', 'shift schedule')                                          # ... in the subject or an attachment name = Roster Updating
 XL_EXT = ('.xlsx', '.xls', '.xlsm', '.csv')
 DASH = {'q': queue.Queue(), 'wake': threading.Event(), 'seen': set(), 'first': True, 'live': True, 'force': False, 'status': ('Starting ...', MUTED), 'new': set()}
-
-# ---- dark "control room" palette (only used inside the Dashboard tab)
-D_BG, D_PANEL, D_PANEL2, D_EDGE, D_TEXT, D_MUTED = '#080d1a', '#101a33', '#0c1429', '#25345f', '#e8eefc', '#7f8fb5'
-MODS = {'leave':  {'title': 'Leave Posting\nModule',   'color': '#2ec5ff'},
-        'roster': {'title': 'Roster Updating\nModule', 'color': '#a78bfa'},
-        'delete': {'title': 'Leave Deletion\nModule',  'color': '#ff7a7a'},
-        'reply':  {'title': 'Email\nReplies',          'color': '#34e0a1'}}
-T_WORK, T_PACKET, T_REPLY = 1.5, 1.0, 5.0                                              # seconds: module light -> light packet to Email Replies -> light runs round the Email Replies box
+MODS = {'leave':  {'title': 'Leave Posting\nModule',   'color': '#1565c0'},
+        'roster': {'title': 'Roster Updating\nModule', 'color': '#e08a00'},
+        'delete': {'title': 'Leave Deletion\nModule',  'color': '#c62828'},
+        'reply':  {'title': 'Email Replies',           'color': '#1a7f37'}}
+T_WORK, T_FLY, T_ENTER, T_CLOSE = 1.0, 1.6, 0.9, 0.7                                  # seconds: module works -> email flies -> goes into the open box -> lid closes
+LID_OPEN = 78.0                                                                          # lid angle in degrees when open
 
 
 def mix(c1, c2, t):
@@ -1803,103 +1801,102 @@ def mix(c1, c2, t):
     return '#%02x%02x%02x' % tuple(int(a[i] + (b[i] - a[i]) * max(0.0, min(1.0, t))) for i in range(3))
 
 
-dstyle = ttk.Style()
-dstyle.configure('DashD.Treeview', rowheight=27, font=('Segoe UI', 9), fieldbackground=D_PANEL, background=D_PANEL, foreground=D_TEXT, bordercolor=D_PANEL, lightcolor=D_PANEL, darkcolor=D_PANEL, relief='flat')
-dstyle.configure('DashD.Treeview.Heading', font=('Segoe UI', 9, 'bold'), background=D_PANEL2, foreground=D_MUTED, relief='flat', padding=(6, 6), bordercolor=D_EDGE, lightcolor=D_PANEL2, darkcolor=D_PANEL2)
-dstyle.map('DashD.Treeview', background=[('selected', '#1d3a73')], foreground=[('selected', 'white')])
-dstyle.configure('DashD.Vertical.TScrollbar', background='#2a3a6b', troughcolor=D_PANEL, bordercolor=D_PANEL, lightcolor='#2a3a6b', darkcolor='#2a3a6b', arrowcolor=D_TEXT, gripcount=0)
-dstyle.configure('DashD.TCheckbutton', background=D_BG, foreground=D_TEXT, font=FN, indicatorbackground=D_PANEL, indicatorforeground='white', focuscolor=D_BG, indicatorsize=16, indicatormargin=(0, 0, 8, 0))
-dstyle.map('DashD.TCheckbutton', background=[('active', D_BG)], indicatorbackground=[('selected', '#2ec5ff'), ('!selected', D_PANEL)], indicatorforeground=[('selected', D_BG)])
+def _ease(t): t = max(0.0, min(1.0, t)); return t * t * (3 - 2 * t)
 
-tab_dash.configure(bg=D_BG)
+
+dstyle = ttk.Style(); dstyle.configure('Dash.Treeview', rowheight=27, font=('Segoe UI', 9), fieldbackground='white', background='white', bordercolor=LINE)
+dstyle.configure('Dash.Treeview.Heading', font=('Segoe UI', 9, 'bold'), background='#f1f1f1', foreground=INK, relief='flat', padding=(6, 6))
+dstyle.map('Dash.Treeview', background=[('selected', '#dbe8fb')], foreground=[('selected', INK)])
 dash_sub = tk.StringVar(value='')
 
 # ---- top bar
-dh = tk.Frame(tab_dash, bg=D_BG); dh.pack(fill='x', padx=16, pady=(12, 2))
-dh_l = tk.Frame(dh, bg=D_BG); dh_l.pack(side='left')
-tk.Label(dh_l, text='MAIL AUTOMATION  CONTROL CENTER', font=('Segoe UI', 15, 'bold'), fg=D_TEXT, bg=D_BG).pack(anchor='w')
-tk.Label(dh_l, textvariable=dash_sub, font=('Segoe UI', 9), fg=D_MUTED, bg=D_BG).pack(anchor='w')
-dh_r = tk.Frame(dh, bg=D_BG); dh_r.pack(side='right')
-dash_state = tk.Label(dh_r, text='\u25cf  Starting ...', font=('Segoe UI', 10, 'bold'), fg=D_MUTED, bg=D_BG); dash_state.pack(side='right', padx=(14, 0))
+dh = tk.Frame(tab_dash, bg=BG); dh.pack(fill='x', padx=12, pady=(10, 2))
+dh_l = tk.Frame(dh, bg=BG); dh_l.pack(side='left')
+tk.Label(dh_l, text='Live Mail Dashboard', font=('Segoe UI', 14, 'bold'), fg=INK, bg=BG).pack(anchor='w')
+tk.Label(dh_l, textvariable=dash_sub, font=('Segoe UI', 9), fg=MUTED, bg=BG).pack(anchor='w')
+dh_r = tk.Frame(dh, bg=BG); dh_r.pack(side='right')
+dash_state = tk.Label(dh_r, text='\u25cf  Starting ...', font=('Segoe UI', 10, 'bold'), fg=MUTED, bg=BG); dash_state.pack(side='right', padx=(14, 0))
 ttk.Button(dh_r, text='Refresh now', style='Primary.TButton', command=lambda: dash_refresh()).pack(side='right')
-ttk.Checkbutton(dh_r, text='Live', variable=dash_on, style='DashD.TCheckbutton', command=lambda: DASH.__setitem__('live', dash_on.get())).pack(side='right', padx=(0, 10))
+ttk.Checkbutton(dh_r, text='Live', variable=dash_on, style='Card.TCheckbutton', command=lambda: DASH.__setitem__('live', dash_on.get())).pack(side='right', padx=(0, 10))
 
 # ---- settings strip
-dc = tk.Frame(tab_dash, bg=D_BG); dc.pack(fill='x', padx=16, pady=(4, 2))
+dc = tk.Frame(tab_dash, bg=BG); dc.pack(fill='x', padx=12, pady=(2, 4))
 for _t, _v, _w in (('Mailbox', dash_box, 30), ('Refresh every (sec)', dash_sec, 6), ('Look back (days)', dash_days, 5)):
-    tk.Label(dc, text=_t, font=FN, fg=D_MUTED, bg=D_BG).pack(side='left', padx=(0, 6)); ttk.Entry(dc, textvariable=_v, width=_w, justify='center' if _w < 10 else 'left').pack(side='left', padx=(0, 16))
+    tk.Label(dc, text=_t, font=FN, fg=MUTED, bg=BG).pack(side='left', padx=(0, 6)); ttk.Entry(dc, textvariable=_v, width=_w, justify='center' if _w < 10 else 'left').pack(side='left', padx=(0, 16))
 ttk.Button(dc, text='Save', command=lambda: save()).pack(side='left')
-ttk.Button(dc, text='Test light effect', command=lambda: dash_test_fx()).pack(side='right')
+ttk.Button(dc, text='Test effect', command=lambda: dash_test_fx()).pack(side='right')
 
-# ---- body: left = Unread Mails, right = module canvas
-dbody = tk.Frame(tab_dash, bg=D_BG); dbody.pack(fill='both', expand=True, padx=16, pady=(8, 12))
+# ---- body: left = Unread Mails, right = modules + Email Replies box
+dbody = tk.Frame(tab_dash, bg=BG); dbody.pack(fill='both', expand=True, padx=12, pady=(4, 10))
 dbody.columnconfigure(0, weight=2, uniform='dash'); dbody.columnconfigure(1, weight=3, uniform='dash'); dbody.rowconfigure(0, weight=1)
 
-dleft = tk.Frame(dbody, bg=D_PANEL, highlightthickness=2, highlightbackground=D_EDGE, highlightcolor=D_EDGE); dleft.grid(row=0, column=0, sticky='nsew')
-dlh = tk.Frame(dleft, bg=D_PANEL2); dlh.pack(fill='x')
-tk.Frame(dlh, bg='#2ec5ff', width=5).pack(side='left', fill='y')
-tk.Label(dlh, text='Unread Mails', font=('Segoe UI', 13, 'bold'), fg=D_TEXT, bg=D_PANEL2).pack(side='left', padx=14, pady=14)
-unread_badge = tk.Label(dlh, text='0', font=('Segoe UI', 11, 'bold'), fg=D_BG, bg='#2ec5ff', padx=14, pady=2); unread_badge.pack(side='right', padx=14)
-tk.Frame(dleft, bg=D_EDGE, height=2).pack(fill='x')
-dwrap = tk.Frame(dleft, bg=D_PANEL); dwrap.pack(fill='both', expand=True, padx=6, pady=(6, 0))
-unread_tv = ttk.Treeview(dwrap, columns=('time', 'from', 'subj', 'att'), show='headings', style='DashD.Treeview')
+dleft = tk.Frame(dbody, bg='white', highlightthickness=2, highlightbackground=INK, highlightcolor=INK); dleft.grid(row=0, column=0, sticky='nsew')
+dlh = tk.Frame(dleft, bg='#f4f7fc'); dlh.pack(fill='x')
+tk.Frame(dlh, bg=PRIMARY, width=5).pack(side='left', fill='y')
+tk.Label(dlh, text='Unread Mails', font=('Segoe UI', 13, 'bold'), fg=INK, bg='#f4f7fc').pack(side='left', padx=14, pady=14)
+unread_badge = tk.Label(dlh, text='0', font=('Segoe UI', 11, 'bold'), fg='white', bg=PRIMARY, padx=14, pady=2); unread_badge.pack(side='right', padx=14)
+tk.Frame(dleft, bg=INK, height=2).pack(fill='x')
+dwrap = tk.Frame(dleft, bg='white'); dwrap.pack(fill='both', expand=True, padx=6, pady=(6, 0))
+unread_tv = ttk.Treeview(dwrap, columns=('time', 'from', 'subj', 'att'), show='headings', style='Dash.Treeview')
 for _k, _t, _w, _st in (('time', 'Received', 80, False), ('from', 'From', 120, False), ('subj', 'Subject', 190, True), ('att', 'Att', 34, False)): unread_tv.heading(_k, text=_t); unread_tv.column(_k, width=_w, anchor='w', stretch=_st)
-_sc = ttk.Scrollbar(dwrap, orient='vertical', command=unread_tv.yview, style='DashD.Vertical.TScrollbar'); unread_tv.configure(yscrollcommand=_sc.set); _sc.pack(side='right', fill='y'); unread_tv.pack(side='left', fill='both', expand=True)
-unread_tv.tag_configure('odd', background='#0e1730'); unread_tv.tag_configure('new', background='#12422f', foreground='#9bffd2')
-unread_foot = tk.Label(dleft, text='', font=('Segoe UI', 8), fg=D_MUTED, bg=D_PANEL, anchor='w'); unread_foot.pack(fill='x', padx=12, pady=(4, 8))
+_sc = ttk.Scrollbar(dwrap, orient='vertical', command=unread_tv.yview); unread_tv.configure(yscrollcommand=_sc.set); _sc.pack(side='right', fill='y'); unread_tv.pack(side='left', fill='both', expand=True)
+unread_tv.tag_configure('odd', background='#f8f9fb'); unread_tv.tag_configure('new', background='#e3f4e6')
+unread_foot = tk.Label(dleft, text='', font=('Segoe UI', 8), fg=MUTED, bg='white', anchor='w'); unread_foot.pack(fill='x', padx=12, pady=(4, 8))
 
-CV = tk.Canvas(dbody, bg=D_BG, highlightthickness=0); CV.grid(row=0, column=1, sticky='nsew', padx=(16, 0))
-G = {'shapes': {}, 'counts': {'leave': 0, 'roster': 0, 'delete': 0, 'reply': 0}, 'status': {k: 'Idle' for k in MODS}, 'jobs': [], 'days': 7, 'test': 0}
-
-
-def _shape(pts):
-    cum = [0.0]
-    for i in range(len(pts)): x1, y1 = pts[i]; x2, y2 = pts[(i + 1) % len(pts)]; cum.append(cum[-1] + math.hypot(x2 - x1, y2 - y1))
-    return {'pts': pts, 'cum': cum, 'len': cum[-1], 'cx': sum(p[0] for p in pts) / len(pts), 'cy': sum(p[1] for p in pts) / len(pts)}
-
-
-def _point_at(sh, s):
-    s %= sh['len']; cum, pts = sh['cum'], sh['pts']
-    for i in range(len(pts)):
-        if s <= cum[i + 1]:
-            t = (s - cum[i]) / max(1e-6, cum[i + 1] - cum[i]); x1, y1 = pts[i]; x2, y2 = pts[(i + 1) % len(pts)]
-            return x1 + (x2 - x1) * t, y1 + (y2 - y1) * t
-    return pts[0]
+CV = tk.Canvas(dbody, bg=BG, highlightthickness=0); CV.grid(row=0, column=1, sticky='nsew', padx=(14, 0))
+G = {'hex': {}, 'box': None, 'r': 60, 'counts': {'leave': 0, 'roster': 0, 'delete': 0, 'reply': 0}, 'status': {k: 'Idle' for k in MODS}, 'jobs': [], 'days': 7, 'test': 0, 'boxdyn': False}
 
 
 def _hexagon(cx, cy, r): return [(cx + r * math.cos(math.radians(a)), cy + r * math.sin(math.radians(a))) for a in (-90, -30, 30, 90, 150, 210)]
 
 
-def _pentagon(cx, top, w, h): return [(cx - 0.40 * w, top), (cx + 0.40 * w, top), (cx + 0.50 * w, top + 0.60 * h), (cx, top + h), (cx - 0.50 * w, top + 0.60 * h)]
-
-
 def dash_layout(w, h):
-    r = max(46, min(w * 0.165, h * 0.17)); pw = min(w * 0.36, h * 0.40); ph = pw * 1.18
-    G['shapes'] = {'leave': _shape(_hexagon(w * 0.26, h * 0.17 + r * 0.15, r)), 'roster': _shape(_hexagon(w * 0.74, h * 0.17 + r * 0.15, r)),
-                   'delete': _shape(_hexagon(w * 0.50, h * 0.47, r)), 'reply': _shape(_pentagon(w * 0.74, h - ph - 14, pw, ph))}
+    r = max(44, min(w * 0.15, h * 0.16)); y1 = r + 16
+    G['hex'] = {'leave': (w * 0.22, y1), 'roster': (w * 0.66, y1), 'delete': (w * 0.44, y1 + r * 1.75)}
+    bw = max(170, min(w * 0.27, 215)); bh = bw * 0.60; cx = min(w * 0.76, w - bw / 2 - 14)
+    G['box'] = {'cx': cx, 'top': h - bh - 24, 'w': bw, 'h': bh, 'lid': bw * 0.36}
     G['r'] = r
 
 
+def _draw_hex(k):
+    cx, cy = G['hex'][k]; r = G['r']; col = MODS[k]['color']; flat = [c for p in _hexagon(cx, cy, r) for c in p]
+    CV.create_polygon(flat, fill=mix(col, '#ffffff', 0.91), outline=col, width=3, joinstyle='round', tags='mod')
+    tf, nf, sf = max(9, int(r * 0.125)), max(16, int(r * 0.36)), max(8, int(r * 0.095))
+    CV.create_text(cx, cy - r * 0.34, text=str(G['counts'][k]), fill=col, font=('Segoe UI', nf, 'bold'), tags='mod')
+    CV.create_text(cx, cy + r * 0.10, text=MODS[k]['title'], fill=INK, font=('Segoe UI', tf, 'bold'), justify='center', tags='mod')
+    CV.create_text(cx, cy + r * 0.52, text=G['status'][k] if G['status'][k] != 'Idle' else f"last {G['days']} days", fill=MUTED, font=('Segoe UI', sf), tags='mod')
+
+
+def _env(x, y, s, col, tag):
+    """A small envelope (the mail) centred at x, y."""
+    w, h = 40 * s, 27 * s
+    CV.create_oval(x - w * 0.85, y - w * 0.7, x + w * 0.85, y + w * 0.7, fill=mix(col, '#ffffff', 0.88), outline='', tags=tag)
+    CV.create_rectangle(x - w / 2, y - h / 2, x + w / 2, y + h / 2, fill='white', outline=col, width=2, tags=tag)
+    CV.create_line(x - w / 2, y - h / 2, x, y + h * 0.08, x + w / 2, y - h / 2, fill=col, width=2, tags=tag)
+
+
+def _draw_box(theta, envs, glow, tag):
+    """Email Replies box: a small box with a lid that opens. theta = lid angle (0 closed .. LID_OPEN open); envs = [(x, y, scale)] drawn inside the slot."""
+    b = G['box']; col = MODS['reply']['color']; x0, x1, y0, y1 = b['cx'] - b['w'] / 2, b['cx'] + b['w'] / 2, b['top'], b['top'] + b['h']; sn = math.sin(math.radians(theta))
+    lh = 12 + (b['lid'] - 12) * sn; sh = 14 * sn                                                       # lid height + perspective
+    lid_fill = mix(col, '#ffffff', 0.78)
+    CV.create_polygon([(x0 - 4, y0), (x1 + 4, y0), (x1 + 4 - sh, y0 - lh), (x0 - 4 + sh, y0 - lh)], fill=lid_fill, outline=col, width=3, joinstyle='round', tags=tag)      # lid (hinged at the top edge)
+    if sn > 0.05: CV.create_rectangle(x0 + 6, y0 - 2, x1 - 6, y0 + 16 * sn, fill=mix(col, '#000000', 0.35), outline='', tags=tag)                                     # dark opening
+    for (ex, ey, es) in envs: _env(ex, ey, es, col, tag)
+    if glow > 0: CV.create_rectangle(x0 - 5 - 5 * glow, y0 - 5 - 5 * glow, x1 + 5 + 5 * glow, y1 + 5 + 5 * glow, outline=mix(col, '#ffffff', 1 - glow), width=3, tags=tag)   # soft light ring
+    CV.create_rectangle(x0, y0, x1, y1, fill=mix(col, '#ffffff', 0.90), outline=col, width=3, tags=tag)                                                              # front of the box
+    CV.create_rectangle(x0 + 16, y0 + 9, x1 - 16, y0 + 15, fill=mix(col, '#000000', 0.30), outline='', tags=tag)                                                     # mail slot
+    nf, tf, sf = max(16, int(b['h'] * 0.22)), max(10, int(b['h'] * 0.105)), 8
+    CV.create_text(b['cx'], y0 + b['h'] * 0.42, text=str(G['counts']['reply']), fill=col, font=('Segoe UI', nf, 'bold'), tags=tag)
+    CV.create_text(b['cx'], y0 + b['h'] * 0.68, text=MODS['reply']['title'], fill=INK, font=('Segoe UI', tf, 'bold'), tags=tag)
+    CV.create_text(b['cx'], y0 + b['h'] * 0.86, text=G['status']['reply'], fill=MUTED, font=('Segoe UI', sf), tags=tag)
+
+
 def dash_draw_static():
-    CV.delete('all')
-    if not G['shapes']: return
-    rp = G['shapes']['reply']
-    for k in ('leave', 'roster', 'delete'):                                         # connectors (below the shapes)
-        sh = G['shapes'][k]; col = MODS[k]['color']
-        CV.create_line(sh['cx'], sh['cy'], rp['cx'], rp['cy'], fill=mix(col, D_BG, 0.78), width=7, capstyle='round')
-        CV.create_line(sh['cx'], sh['cy'], rp['cx'], rp['cy'], fill=mix(col, D_BG, 0.45), width=2, dash=(6, 6))
-    r = G['r']
-    for k, m in MODS.items():
-        sh = G['shapes'][k]; col = m['color']; flat = [c for p in sh['pts'] for c in p]
-        CV.create_polygon(flat, fill=mix(col, D_BG, 0.86), outline=mix(col, D_BG, 0.80), width=9, joinstyle='round')       # soft glow
-        CV.create_polygon(flat, fill=D_PANEL, outline=mix(col, D_BG, 0.35), width=3, joinstyle='round')
-        cx, cy = sh['cx'], sh['cy'] + (r * 0.10 if k == 'reply' else 0)
-        tf, nf, sf = max(9, int(r * 0.125)), max(16, int(r * 0.34)), max(8, int(r * 0.095))
-        CV.create_text(cx, cy - r * (0.34 if k != 'reply' else 0.18), text=str(G['counts'][k]), fill=col, font=('Segoe UI', nf, 'bold'))
-        CV.create_text(cx, cy + r * (0.10 if k != 'reply' else 0.26), text=m['title'], fill=D_TEXT, font=('Segoe UI', tf, 'bold'), justify='center')
-        stx = G['status'][k] if G['status'][k] != 'Idle' or k == 'reply' else f"last {G['days']} days"
-        CV.create_text(cx, cy + r * (0.52 if k != 'reply' else 0.58), text=stx, fill=mix(col, D_TEXT, 0.35), font=('Segoe UI', sf))
-    CV.create_text(10, CV.winfo_height() - 8, anchor='sw', text='Light runs through the modules after every processed mail and ends in Email Replies.', fill=D_MUTED, font=('Segoe UI', 8))
+    CV.delete('mod'); CV.delete('box')
+    if not G['hex'] or not G['box']: return
+    for k in ('leave', 'roster', 'delete'): _draw_hex(k)
+    if not G['boxdyn']: _draw_box(0, [], 0, 'box')
 
 
 def _on_cfg(e):
@@ -1910,11 +1907,11 @@ CV.bind('<Configure>', _on_cfg)
 
 
 def dash_fire(key):
-    """Start the light effect: key = leave / roster / delete -> light circles the module, travels to Email Replies, then runs round the Email Replies box.
-    key = 'reply' -> only the Email Replies light (use it when a reply was really sent). Call it from the thread-safe main loop (after / poll)."""
+    """Mail finished -> the envelope leaves the module, flies to the Email Replies box, the lid opens, the mail goes in and the lid closes.
+    key = leave / roster / delete (the module that processed the mail) or 'reply' (a reply was really sent: only the box animation)."""
     if key == 'reply': G['counts']['reply'] += 1
     G['jobs'].append({'key': key, 't0': time.time(), 'stage': 0})
-    G['status'][key] = 'Processing ...' if key != 'reply' else 'Replying ...'
+    G['status'][key] = 'Processing ...' if key != 'reply' else 'Receiving ...'
     dash_draw_static()
 
 
@@ -1922,48 +1919,52 @@ def dash_test_fx():
     G['test'] += 1; dash_fire(('leave', 'roster', 'delete')[G['test'] % 3])
 
 
-def _comet(sh, head, col, n=30, step=7.0, big=1.0):
-    pts = [_point_at(sh, head - i * step) for i in range(n + 1)]
-    for i in range(n):
-        f = i / n; c = mix(col, D_BG, 0.15 + 0.85 * f); wdt = max(1.5, (6.0 - 4.5 * f) * big)
-        CV.create_line(pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1], fill=c, width=wdt, capstyle='round', tags='fx')
-    x, y = pts[0]
-    CV.create_oval(x - 11 * big, y - 11 * big, x + 11 * big, y + 11 * big, fill=mix(col, D_BG, 0.7), outline='', tags='fx')
-    CV.create_oval(x - 5 * big, y - 5 * big, x + 5 * big, y + 5 * big, fill='white', outline='', tags='fx')
+def _bez(p0, p1, p2, t): u = 1 - t; return u * u * p0[0] + 2 * u * t * p1[0] + t * t * p2[0], u * u * p0[1] + 2 * u * t * p1[1] + t * t * p2[1]
 
 
 def _fx_tick():
     try:
-        if not G['jobs'] or not G['shapes']: root.after(150, _fx_tick); return
-        now = time.time(); CV.delete('fx'); rp = G['shapes']['reply']; redraw = False; keep = []
-        for j in G['jobs']:
-            k = j['key']; col = MODS[k]['color']; e = now - j['t0']
-            t1, t2, t3 = (0, 0, T_REPLY) if k == 'reply' else (T_WORK, T_WORK + T_PACKET, T_WORK + T_PACKET + T_REPLY)
-            sh = G['shapes'][k]
-            if k != 'reply' and e < t1:                                              # 1) the module is working: light circles the hexagon
-                _comet(sh, e / T_WORK * sh['len'] * 1.6, col)
-            elif k != 'reply' and e < t2:                                            # 2) light packet flies from the module to Email Replies
-                if j['stage'] < 1: j['stage'] = 1; G['status'][k] = 'Done ' + datetime.now().strftime('%H:%M:%S'); G['status']['reply'] = 'Replying ...'; redraw = True
-                p = (e - t1) / T_PACKET; p = p * p * (3 - 2 * p); x, y = sh['cx'] + (rp['cx'] - sh['cx']) * p, sh['cy'] + (rp['cy'] - sh['cy']) * p
-                for i in range(6): q_ = max(0, p - i * 0.035); xx, yy = sh['cx'] + (rp['cx'] - sh['cx']) * q_, sh['cy'] + (rp['cy'] - sh['cy']) * q_; CV.create_oval(xx - (9 - i), yy - (9 - i), xx + (9 - i), yy + (9 - i), fill=mix(col, D_BG, 0.1 + i * 0.15), outline='', tags='fx')
-                CV.create_oval(x - 4, y - 4, x + 4, y + 4, fill='white', outline='', tags='fx')
-            elif e < t3:                                                             # 3) Email Replies: light runs round the box
-                if j['stage'] < 2:
-                    j['stage'] = 2; G['status']['reply'] = 'Replying ...'; redraw = True
-                    if k != 'reply': G['status'][k] = 'Done ' + datetime.now().strftime('%H:%M:%S')
-                rc = MODS['reply']['color']; ph = e - t2; pulse = 0.5 + 0.5 * math.sin(ph * 7)
-                CV.create_polygon([c for p_ in rp['pts'] for c in p_], fill='', outline=mix(rc, '#ffffff', 0.15 + 0.45 * pulse), width=3 + int(2 * pulse), joinstyle='round', tags='fx')
-                lap = rp['len'] / 1.4                                               # one lap in 1.4 s
-                _comet(rp, ph * lap, rc, n=34, step=8.0, big=1.15); _comet(rp, ph * lap + rp['len'] / 2, rc, n=34, step=8.0, big=1.15)
-            else:                                                                    # finished
-                G['status']['reply'] = 'Last reply ' + datetime.now().strftime('%H:%M:%S')
-                if k != 'reply': G['status'][k] = 'Idle'
-                redraw = True; continue
-            keep.append(j)
-        G['jobs'] = keep
-        if redraw:
-            dash_draw_static()
-        CV.tag_raise('fx')
+        if G['jobs'] and G['hex'] and G['box']:
+            now = time.time(); CV.delete('fx'); b = G['box']; slot = (b['cx'], b['top'] - 58); redraw = False; keep = []; theta, envs, glow, boxact = 0.0, [], 0.0, False
+            for j in G['jobs']:
+                k = j['key']; col = MODS[k]['color']; e = now - j['t0']
+                if k == 'reply': e += T_WORK + T_FLY - 0.5                                # a reply starts with the box opening above the slot
+                t1, t2, t3, t4 = T_WORK, T_WORK + T_FLY, T_WORK + T_FLY + T_ENTER, T_WORK + T_FLY + T_ENTER + T_CLOSE
+                if e >= t4:                                                              # finished
+                    G['status'][k] = 'Idle' if k != 'reply' else 'Last reply ' + datetime.now().strftime('%H:%M:%S'); G['status']['reply'] = 'Last reply ' + datetime.now().strftime('%H:%M:%S'); redraw = True; continue
+                keep.append(j)
+                if k != 'reply': p0 = G['hex'][k]
+                if e < t1:                                                               # 1) module is working: ripple + the mail appears
+                    p = e / T_WORK
+                    for i in range(2):
+                        ph = (p * 1.6 + i * 0.5) % 1.0; sc = 1 + 0.22 * ph
+                        CV.create_polygon([c for q_ in _hexagon(p0[0], p0[1], G['r'] * sc) for c in q_], fill='', outline=mix(col, '#ffffff', ph), width=3, joinstyle='round', tags='fx')
+                    if p > 0.45: _env(p0[0], p0[1] + G['r'] * 0.05, 0.4 + 0.8 * _ease((p - 0.45) / 0.55), col, 'fx')
+                elif e < t2:                                                             # 2) the mail flies to the box, the lid opens
+                    p = _ease((e - t1) / T_FLY) if k != 'reply' else 1.0
+                    ctrl = ((p0[0] + slot[0]) / 2, max(24, min(p0[1], slot[1]) - 50)) if k != 'reply' else slot
+                    for i in range(7, 0, -1):                                            # light trail behind the mail
+                        if k == 'reply': break
+                        xx, yy = _bez(p0, ctrl, slot, max(0.0, p - i * 0.045)); rr = 8 - i * 0.9
+                        CV.create_oval(xx - rr, yy - rr, xx + rr, yy + rr, fill=mix(col, '#ffffff', 0.35 + i * 0.09), outline='', tags='fx')
+                    x, y = _bez(p0, ctrl, slot, p) if k != 'reply' else slot
+                    envs.append((x, y, 1.0)); boxact = True
+                    theta = max(theta, LID_OPEN * _ease(((e - t1) / T_FLY - 0.45) / 0.55)) if k != 'reply' else max(theta, LID_OPEN * _ease((e - t1 - T_FLY + 0.5) / 0.5))
+                elif e < t3:                                                             # 3) the mail slides into the open box
+                    p = _ease((e - t2) / T_ENTER); envs.append((slot[0], slot[1] + (b['top'] + 16 - slot[1]) * p, 1.0 - 0.15 * p)); boxact = True; theta = max(theta, LID_OPEN)
+                    if j['stage'] < 1: j['stage'] = 1; G['status'][k] = 'Done ' + datetime.now().strftime('%H:%M:%S') if k != 'reply' else G['status'][k]; redraw = True
+                else:                                                                    # 4) lid closes, box glows
+                    p = (e - t3) / T_CLOSE; boxact = True; theta = max(theta, LID_OPEN * (1 - _ease(p * 1.4))); glow = max(glow, math.sin(p * math.pi))
+                    if j['stage'] < 2: j['stage'] = 2; G['status']['reply'] = 'Received'; redraw = True
+            G['jobs'] = keep
+            if boxact:
+                if not G['boxdyn']: G['boxdyn'] = True; CV.delete('box')
+                _draw_box(theta, envs, glow, 'fx')
+            elif G['boxdyn']: G['boxdyn'] = False; redraw = True
+            if not keep and G['boxdyn']: G['boxdyn'] = False; redraw = True
+            if redraw: dash_draw_static()
+            CV.tag_raise('fx')
+        elif G['boxdyn']: G['boxdyn'] = False; CV.delete('fx'); dash_draw_static()
     except Exception: pass
     root.after(40, _fx_tick)
 
@@ -2058,7 +2059,7 @@ def dash_drain():
     G['days'] = res['days']
     for k in ('leave', 'roster', 'delete'): G['counts'][k] = len(res[k])
     dash_draw_static()
-    for k in ('leave', 'roster', 'delete'):                                         # new mail of a module -> light effect
+    for k in ('leave', 'roster', 'delete'):                                         # new mail of a module -> the mail goes into the Email Replies box
         if any(r['id'] in DASH['new'] for r in res[k]): dash_fire(k)
     dash_sub.set(f'{res["folder"]}   |   modules are detected from the mail subject / attachment names')
     DASH['status'] = ('\u25cf  LIVE  ' + f'{res["time"]:%H:%M:%S}', GREEN)
@@ -2066,9 +2067,7 @@ def dash_drain():
 
 def dash_state_update():
     txt, col = DASH['status']
-    if not DASH['live'] and not txt.startswith('\u25cf  Outlook'): txt, col = '\u25cf  PAUSED', D_MUTED
-    elif col == MUTED: col = D_MUTED
-    elif col == GREEN: col = '#34e0a1'
+    if not DASH['live'] and not txt.startswith('\u25cf  Outlook'): txt, col = '\u25cf  PAUSED', MUTED
     dash_state.config(text=txt, fg=col)
 
 
@@ -2206,4 +2205,4 @@ else:
     root.destroy()
 
 # build 2026-11-28 (mail test: win32timezone optional, reply OK button)
-# build 2026-11-28 (new Control Center dashboard: Unread Mails + Leave Posting / Roster Updating / Leave Deletion modules + Email Replies light effect)
+# build 2026-11-28 (light dashboard: Unread Mails + Leave Posting / Roster Updating / Leave Deletion modules + Email Replies box that opens and receives the mail)
