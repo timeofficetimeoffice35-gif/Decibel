@@ -593,7 +593,7 @@ def _dc_date(d, existing=''):
 class DcSession:
     def __init__(self, user, pw):
         self.user, self.pw, self.url, self.page, self.after_login, self.tried = user, pw, '', '', '', []
-        self.jar, self.insecure = http.cookiejar.CookieJar(), False
+        self.jar, self.insecure, self.timeout = http.cookiejar.CookieJar(), False, 120
         self._mk(True)
 
     def _mk(self, verify):
@@ -606,13 +606,13 @@ class DcSession:
         """GET (fields=None) or POST; returns (headers, body bytes). Redirects are followed; self.url = final address."""
         data = urllib.parse.urlencode(fields).encode('utf-8') if fields is not None else None
         try:
-            with self.op.open(urllib.request.Request(url, data=data), timeout=120) as r:
+            with self.op.open(urllib.request.Request(url, data=data), timeout=self.timeout) as r:
                 self.url, body, hd = r.geturl(), r.read(), r.headers
         except Exception as e:
             host = (urllib.parse.urlparse(url).hostname or '').lower()
             if 'CERTIFICATE_VERIFY_FAILED' in str(e) and host.endswith('mydecibel.com') and not self.insecure:
                 self.insecure = True; self._mk(False)                          # certificate chain not verifiable on this PC: retry once for the Decibel host only
-                with self.op.open(urllib.request.Request(url, data=data), timeout=120) as r:
+                with self.op.open(urllib.request.Request(url, data=data), timeout=self.timeout) as r:
                     self.url, body, hd = r.geturl(), r.read(), r.headers
             else: raise
         ctype, disp = hd.get('Content-Type', '').lower(), hd.get('Content-Disposition', '').lower()
@@ -621,7 +621,7 @@ class DcSession:
             self.page = body.decode(enc.group(1) if enc else 'utf-8', 'replace')
         return hd, body
 
-    def login_on(self):
+    def login_on(self, max_tries=None):
         """Sign in on the login page now shown: the User ID and Password go in, then the page's Login control is pressed (button, postback link ...). Each control is tried
         only once (a wrong password is never sent twice through the same button). True = the login page is gone."""
         login_form = lambda: next((f for f in _dc_forms(self.page) if any(e['t'] == 'password' for e in f['els'])), None)
@@ -629,7 +629,7 @@ class DcSession:
         if form is None: return True
         acts = _dc_login_actions(self.page, form)
         if not acts: raise LoginFailed('the login page has no Login button / link that could be found')
-        for label, fields in acts:
+        for label, fields in acts[:max_tries]:
             form = login_form()
             if form is None: return True
             els = form['els']
@@ -1670,7 +1670,7 @@ mt_run.config(command=run_mail_test); mt_poll()
 REP_DIR_DEFAULT = os.path.join(APP, 'Reports')
 v1o, v1 = make_card(br, 'Verification reports  (Decibel links)'); v1o.pack(fill='x', padx=12, pady=(10, 6))
 note(v1, 'Three reports: Employee list, Work Hour (WH) and Leave Balance (LB). The tool logs in to Decibel with the User ID / Password of the Login tab, opens each link and updates the data. '
-         'WH and LB are saved as "WH <date>" / "LB <date>" in the reports folder (the names the Slip Kiosk app reads). Any other Excel / CSV link or a file path also works.').pack(anchor='w', pady=(0, 8))
+         'WH and LB are downloaded the same way as in the Slip Kiosk and saved as "WH Report" / "LB Report" in the reports folder (the old file is replaced). Any other Excel / CSV link or a file path also works.').pack(anchor='w', pady=(0, 8))
 vstat = {'EMP': tk.StringVar(value=''), 'WH': tk.StringVar(value=''), 'LB': tk.StringVar(value='')}
 REP_LOCK = threading.Lock()                                                      # the three reports run one after another, never at the same time
 REP_NEXT = [time.time() + 20]
@@ -1691,31 +1691,172 @@ def fetch_report_bytes(url):
     with open(url.strip('"'), 'rb') as f: return f.read()
 
 
-def run_report(kind):
+# ---- Work Hour (WH) + Leave Balance (LB): the SAME method as the Slip Kiosk (client, service status, dates, Export To Excel, Get Report)
+REPORT_NAMES = {'WH': 'WH Report', 'LB': 'LB Report'}
+REPORT_EXT = ('.xls', '.xlsx', '.xlsm', '.csv', '.tsv', '.txt', '.htm', '.html')
+WH_NEED = ('attendance date', 'emp id', 'employee name', 'emp in', 'emp out', 'remarks')
+CLIENT_RE = re.compile(r'servi(s|ce)\s*tyre')                   # "Service Tyre(s)" / "Servis Tyre(s)"
+STATUS_WORD, CYCLE_DAY = 'in service', 26                       # the WH period starts on the 26th of last month
+
+
+def _wh_dates(today=None):
+    """From = the 26th of LAST month, To = the last day of the CURRENT month."""
+    t = today or date.today()
+    start = (t.replace(day=1) - timedelta(days=1)).replace(day=CYCLE_DAY)
+    end = (t.replace(day=28) + timedelta(days=4)).replace(day=1) - timedelta(days=1)
+    return start, end
+
+
+def download_kiosk_report(kind, url, ses):
+    """Download one report ('WH' or 'LB') -> (file bytes, extension, period text). Raises on any problem."""
+    def dump(content, why):
+        try:
+            with open(os.path.join(APP, f'last_{kind}_download.html'), 'w', encoding='utf-8') as f: f.write(f'<!-- {why} -->\n{content}')
+        except OSError: pass
+    has_login = lambda: _dc_has_login(ses.page, ses.url)
+    ses.go(url)
+    if has_login():                                              # log in with the form the site shows; else with the portal page
+        ses.login_on(1); ses.go(url)
+        site = cfg.get('login_url') or LOGIN_URL
+        if has_login():
+            ses.go(site)
+            if has_login(): ses.login_on(1)
+            ses.go(url)
+    if has_login():
+        dump(ses.page, 'still on the login page')
+        raise LoginFailed('Decibel login failed - check the User ID / password')
+    report = lambda: next((f for f in _dc_forms(ses.page) if _dc_name(f, 'pb_GetReport')), None)
+    form = report()
+    if not form:
+        dump(ses.page, 'report form not found'); raise ValueError(f'report page not recognised (see last_{kind}_download.html)')
+    action = urllib.parse.urljoin(ses.url, form['action'])
+    n = cv = None                                                # 1) client: the page reloads itself when it changes
+    for e in form['els']:
+        if e['t'] == 'select' and (e.get('n') or '').lower().endswith('ddl_client'):
+            n, cv = e['n'], next((v for v, tx, _ in e['opts'] if CLIENT_RE.search(' '.join(tx.lower().split()))), None)
+    if n is None or cv is None:
+        dump(ses.page, 'client not in the list'); raise ValueError('client "Service / Servis Tyres" not in the list')
+    ses.go(action, _dc_payload(form, {n: cv, '__EVENTTARGET': n, '__EVENTARGUMENT': ''}))
+    form = report()
+    if not form:
+        dump(ses.page, 'report form lost after choosing the client'); raise ValueError('report page not recognised after choosing the client')
+    action = urllib.parse.urljoin(ses.url, form['action'])
+    over = {'__EVENTTARGET': '', '__EVENTARGUMENT': '', n: cv}
+    ex = _dc_name(form, 'cb_ExportToExcel')
+    if ex: over[ex] = 'on'
+    sn, sv = _dc_option(form, 'ddl_ServiceStatus', text=STATUS_WORD)     # 2) service status = In Service
+    if sn:
+        if sv is None: raise ValueError(f'service status "{STATUS_WORD}" not in the list')
+        over[sn] = sv
+    if kind == 'WH':                                                     # 3) date range
+        a, b = _wh_dates(); period = f'{a:%d %b %Y} to {b:%d %b %Y}'
+        for pre, d in (('F', a), ('T', b)):
+            for suf, val in (('Day', d.day), ('Month', d.month), ('Year', d.year)):
+                dn, ov = _dc_option(form, f'ddl_{pre}{suf}', want=val)
+                if dn is None or ov is None: raise ValueError(f'{pre}{suf} {val} not in the list')
+                over[dn] = ov
+    else:                                                                # LB: always the present month / year
+        now = date.today(); period = f'{now:%b %Y}'
+        for suf, val in (('Month', now.month), ('Year', now.year)):
+            dn, ov = _dc_option(form, f'ddl_F{suf}', want=val)
+            if dn and ov is not None: over[dn] = ov
+    hd, body = ses.go(action, _dc_payload(form, over, _dc_name(form, 'pb_GetReport')))     # 4) Get Report
+    disp, ctype = hd.get('Content-Disposition', ''), hd.get('Content-Type', '').lower()
+    is_file = 'attachment' in disp.lower() or 'text/html' not in ctype or (b'aspnetForm' not in body[:200000] and b'<table' in body.lower())
+    if not is_file or not body.strip():
+        dump(ses.page, 'no file came back'); raise ValueError(f'no report file came back (see last_{kind}_download.html)')
+    m = re.search(r'filename\*?=(?:UTF-8\'\')?"?([^";]+)', disp, re.I)
+    ext = os.path.splitext(urllib.parse.unquote(m.group(1)).strip())[1].lower() if m else ''
+    if ext not in REPORT_EXT: ext = '.xlsx' if body[:2] == b'PK' else '.xls'
+    return body, ext, period
+
+
+def check_report(raw, kind):
+    """The first rows must hold the report's header and data, else ValueError (a bad download never replaces the good file)."""
+    if raw[:2] == b'PK':
+        import openpyxl
+        wb = openpyxl.load_workbook(io.BytesIO(raw), read_only=True, data_only=True)
+        ws = wb.worksheets[0]; ws.reset_dimensions()
+        rows = []
+        for r in ws.iter_rows(values_only=True):
+            rows.append(list(r))
+            if len(rows) >= 400: break
+        wb.close()
+    elif raw[:4] == b'\xd0\xcf\x11\xe0':
+        rows = read_sheets(raw)[0][:400]
+    else:
+        head = raw[:4 << 20]
+        enc = 'utf-16' if head[:2] in (b'\xff\xfe', b'\xfe\xff') else 'utf-8-sig'
+        text = head.decode(enc, 'replace')
+        if '<table' in text.lower():
+            h = _Html(); h.feed(text); rows = h.rows[:400]
+        else:
+            first = text.split('\n', 1)[0]
+            rows = list(csv.reader(io.StringIO(text[:200000]), delimiter=max(',;\t|', key=first.count)))[:400]
+    need = WH_NEED if kind == 'WH' else ('emp id',)
+    for i, r in enumerate(rows[:121]):
+        h = [' '.join(str(c if c is not None else '').split()).lower() for c in r]
+        if all(x in h for x in need):
+            j = h.index('emp id')
+            if any(len(x) > j and re.search(r'\d', str(x[j] or '')) for x in rows[i + 1:]): return
+            raise ValueError(f'no data rows found in the {kind} report')
+    raise ValueError(f'the file received is not a {kind} report (header row not found)')
+
+
+def save_report(kind, raw, ext):
+    """Save as 'WH Report' / 'LB Report' in the reports folder, replacing the old file."""
+    d = rep_folder(); path = os.path.join(d, REPORT_NAMES[kind] + ext); tmp = path + '.tmp'
+    try:
+        with open(tmp, 'wb') as f: f.write(raw)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp): os.remove(tmp)
+    for e in REPORT_EXT:                                          # same report saved earlier with another extension
+        old = os.path.join(d, REPORT_NAMES[kind] + e)
+        if e != ext and os.path.exists(old):
+            try: os.remove(old)
+            except OSError: pass
+    return path
+
+
+def run_report(kind, manual=False, ses=None):
     """Download one report now (EMP = employee list, WH, LB). Returns the status text. Called by the buttons and by the timer."""
+    who = (cfg.get('dc_user', ''), cfg.get('dc_pass', ''))
     try:
         if kind == 'EMP':
             if not cfg['list_url'].strip(): msg = 'No link'
-            else: refresh_list(cfg, manual=True); msg = f'{datetime.now():%d %b %H:%M}  {LIST["result"]}'
+            else: refresh_list(cfg, manual=manual); msg = f'{datetime.now():%d %b %H:%M}  {LIST["result"]}'
         else:
             url = ((cfg.get('wh_url') if kind == 'WH' else cfg.get('lb_url')) or '').strip()
             if not url: msg = 'No link'
+            elif not manual and LIST.get('refused') == who:
+                msg = 'Skipped: this login was refused. Correct it, then press the Download button.'
             else:
-                raw = fetch_report_bytes(url)
-                ext = '.xlsx' if raw[:2] == b'PK' else ('.csv' if raw[:1] not in (b'<', b'\xd0') and b',' in raw[:400] and b'<' not in raw[:50] else '.xls')
-                path = os.path.join(rep_folder(), f'{kind} {datetime.now():%d %b %Y}{ext}')
-                with open(path + '.tmp', 'wb') as f: f.write(raw)
-                os.replace(path + '.tmp', path)
-                msg = f'Saved {datetime.now():%d %b %H:%M}: {os.path.basename(path)} ({len(raw) // 1024} KB)'; log(f'{kind} report saved: {path}')
+                if re.match(r'https?://', url, re.I) and 'originateat' in url.lower():
+                    if not all(who): raise ValueError('enter the Decibel User ID and Password in the Login tab')
+                    if ses is None: ses = DcSession(*who)
+                    ses.timeout = 300
+                    raw, ext, period = download_kiosk_report(kind, url, ses)
+                    LIST['refused'] = None
+                else:                                             # any other link or a file path
+                    raw, period = fetch_report_bytes(url), ''
+                    ext = '.xlsx' if raw[:2] == b'PK' else ('.csv' if raw[:1] not in (b'<', b'\xd0') and b',' in raw[:400] and b'<' not in raw[:50] else '.xls')
+                check_report(raw, kind)
+                path = save_report(kind, raw, ext)
+                msg = f'Saved {datetime.now():%d %b %H:%M}: {os.path.basename(path)} ({len(raw) // 1024} KB)' + (f'  [{period}]' if period else ''); log(f'{kind} report saved: {path}')
     except Exception as e:
+        if isinstance(e, LoginFailed): LIST['refused'] = who
         msg = f'FAILED {datetime.now():%d %b %H:%M}: {e}'; log(f'{kind} report download failed: {e}')
     vstat[kind].set(msg); return msg
 
 
-def run_all_reports():
+def run_all_reports(manual=False):
     with REP_LOCK:
-        for k in ('EMP', 'WH', 'LB'):
-            vstat[k].set('Downloading ...'); run_report(k)
+        who = (cfg.get('dc_user', ''), cfg.get('dc_pass', ''))
+        ses = DcSession(*who)                                    # WH + LB share one login
+        for k in ('WH', 'LB', 'EMP'):
+            vstat[k].set('Downloading ...'); run_report(k, manual, ses if k != 'EMP' else None)
+            if LIST.get('refused') == who: manual = False        # a refused password is not sent again for the next report
     REP_NEXT[0] = time.time() + max(1, int(cfg.get('rep_min') or 60)) * 60
 
 
@@ -1723,12 +1864,12 @@ def download_vreport(kind):
     if not save(): return
     def work():
         if REP_LOCK.locked(): vstat[kind].set('Another report download is running - try again in a moment'); return
-        with REP_LOCK: vstat[kind].set('Downloading ...'); run_report(kind)
+        with REP_LOCK: vstat[kind].set('Downloading ...'); run_report(kind, True)
     threading.Thread(target=work, daemon=True).start()
 
 
 def run_all_now():
-    if save(): threading.Thread(target=run_all_reports, daemon=True).start()
+    if save(): threading.Thread(target=run_all_reports, args=(True,), daemon=True).start()
 
 
 for _lbl, _k, _var in (('Employee list link', 'EMP', list_url), ('Work Hour report link', 'WH', wh_url), ('Leave Balance report link', 'LB', lb_url)):
@@ -2110,9 +2251,9 @@ def daily_mail():
         else: body += f'The punch log file is too big to attach: {pp}\n'
     else: body += '\nNo new punch logs since the last e-mail.\n'
     try:
-        for fn in sorted(os.listdir(rep_folder())):                                   # today's WH / LB files
-            if fn[:2] in ('WH', 'LB') and f'{day:%d %b %Y}' in fn:
-                fp = os.path.join(rep_folder(), fn)
+        for fn in sorted(os.listdir(rep_folder())):                                   # WH / LB files downloaded today
+            fp = os.path.join(rep_folder(), fn)
+            if fn.startswith(('WH Report.', 'LB Report.')) and not fn.endswith('.tmp') and date.fromtimestamp(os.path.getmtime(fp)) == day:
                 if os.path.getsize(fp) <= 20 * 1024 * 1024: atts.append((fn, open(fp, 'rb').read()))
     except OSError: pass
     send_mail(f'Enroll Sync daily report {day:%d %b %Y}', body, atts)
