@@ -73,11 +73,14 @@ def _default_machines():
 
 cfg = {'port': 4370, 'comm_key': 0, 'interval': 60, 'machines': None,
        'list_url': 'https://mydecibel.com/EDM/Originate.aspx?AR=none&ReportIndex=278', 'login_url': 'https://bpo.mydecibel.com/login.aspx', 'list_min': 60, 'del_leavers': False, 'dc_user': 'ST.404473', 'dc_pass': 'Ahmed!@4190',
-       'backup_dir': '', 'wh_url': '', 'lb_url': '', 'rep_dir': '', 'rep_auto': True, 'rep_min': 60,
+       'backup_dir': '', 'wh_url': 'https://mydecibel.com/TMS/OriginateAt02.aspx?AR=none&ReportIndex=846', 'lb_url': 'https://mydecibel.com/TMS/OriginateAt02.aspx?AR=none&ReportIndex=39',
+       'dash_box': 'td.timeoffice@servis.com', 'dash_sec': 60, 'dash_days': 7, 'rep_dir': '', 'rep_auto': True, 'rep_min': 60,
        'mail_on': True, 'mail_to': '', 'mail_server': 'smtp.gmail.com', 'mail_port': 587, 'mail_user': '', 'mail_pass': '', 'mail_time': '20:00', 'mail_last': ''}
 cfg.update(load_json(CFG_FILE, {}))
 if 'reportindex=1839' in str(cfg.get('list_url', '')).lower(): cfg['list_url'] = 'https://mydecibel.com/EDM/Originate.aspx?AR=none&ReportIndex=278'      # old Attendance Register link -> new employee report (ReportIndex=278)
 cfg['list_url'] = cfg.get('list_url', '').replace('CustomAttendanceReport.aspx?&ReportIndex', 'CustomAttendanceReport.aspx?ReportIndex')   # old saved link -> link of the steps file
+for _k, _v in (('wh_url', 'https://mydecibel.com/TMS/OriginateAt02.aspx?AR=none&ReportIndex=846'), ('lb_url', 'https://mydecibel.com/TMS/OriginateAt02.aspx?AR=none&ReportIndex=39')):
+    if not str(cfg.get(_k, '')).strip(): cfg[_k] = _v                                  # saved empty by the older version -> the real link
 if not cfg.get('dc_user') or not cfg.get('dc_pass'): cfg['dc_user'], cfg['dc_pass'] = 'ST.404473', 'Ahmed!@4190'                   # User ID / Password of step 2
 if not cfg.get('machines'):                                                   # first run, or settings of the older version (fixed IN / OUT rows)
     old, ms = cfg.get('rows') or {}, []
@@ -1254,7 +1257,7 @@ def _walk(w):
 
 
 def apply_lock():
-    try: free = {str(pg_from), str(pg_to), str(pg_id), str(mt_box), str(mt_n), str(mt_save)}                                                               # the report date filters only choose what to look at
+    try: free = {str(mt_box), str(mt_n), str(mt_save), str(dash_on)}                                                               # the report date filters only choose what to look at
     except NameError: free = set()
     st = ['!disabled'] if EDIT['on'] else ['disabled']
     for w in _walk(root):
@@ -1326,7 +1329,6 @@ def _tab_click(e):
     if nb.tabs()[idx] == TAB['cur']: return None
     if ask_password('Enter the password to open the tab "' + nb.tab(idx, 'text') + '"'):
         TAB['cur'] = nb.tabs()[idx]; nb.select(idx)
-        if nb.tabs()[idx] == str(tab_data): show_leavers()
     return 'break'
 
 
@@ -1352,6 +1354,7 @@ S = lambda k: tk.StringVar(value=str(cfg[k])); B = lambda k: tk.BooleanVar(value
 interval, comm = S('interval'), S('comm_key')
 list_url, dc_user, dc_pass = S('list_url'), S('dc_user'), S('dc_pass')
 wh_url, lb_url, rep_dir, rep_min, rep_auto = S('wh_url'), S('lb_url'), S('rep_dir'), S('rep_min'), B('rep_auto')
+dash_box, dash_sec, dash_days, dash_on = S('dash_box'), S('dash_sec'), S('dash_days'), tk.BooleanVar(value=True)
 mail_on, mail_to, mail_server, mail_port, mail_user, mail_pass, mail_time = B('mail_on'), S('mail_to'), S('mail_server'), S('mail_port'), S('mail_user'), S('mail_pass'), S('mail_time')
 
 # ================================================================ Connectivity tab
@@ -1417,7 +1420,7 @@ def save():
     try:
         mt = datetime.strptime(mail_time.get().strip(), '%H:%M').strftime('%H:%M')      # 8:00 is kept as 08:00
         new = dict(interval=max(10, int(interval.get())), comm_key=int(comm.get()),
-                   list_url=list_url.get().strip(), wh_url=wh_url.get().strip(), lb_url=lb_url.get().strip(), rep_dir=rep_dir.get().strip(), rep_min=max(1, int(rep_min.get())), list_min=max(1, int(rep_min.get())), rep_auto=rep_auto.get(), dc_user=dc_user.get().strip(), dc_pass=dc_pass.get(),
+                   list_url=list_url.get().strip(), wh_url=wh_url.get().strip(), lb_url=lb_url.get().strip(), rep_dir=rep_dir.get().strip(), rep_min=max(1, int(rep_min.get())), list_min=max(1, int(rep_min.get())), rep_auto=rep_auto.get(), dash_box=dash_box.get().strip(), dash_sec=max(15, int(dash_sec.get())), dash_days=max(1, int(dash_days.get())), dc_user=dc_user.get().strip(), dc_pass=dc_pass.get(),
                    mail_on=mail_on.get(), mail_to=mail_to.get().strip(), mail_server=mail_server.get().strip(), mail_port=int(mail_port.get()), mail_user=mail_user.get().strip(),
                    mail_pass=mail_pass.get(), mail_time=mt)
     except ValueError:
@@ -1465,7 +1468,6 @@ lbl(lc, 'Decibel User ID', width=18, anchor='w').pack(side='left'); ttk.Entry(lc
 lbl(lc, 'Password').pack(side='left'); dc_pw_e = ttk.Entry(lc, textvariable=dc_pass, width=22, show='*'); dc_pw_e.pack(side='left', padx=8)
 dc_show = tk.BooleanVar(value=False)
 tk.Checkbutton(lc, text='Show', variable=dc_show, bg='white', activebackground='white', fg=MUTED, font=FN, bd=0, highlightthickness=0, command=lambda: dc_pw_e.config(show='' if dc_show.get() else '*')).pack(side='left')
-list_status, lv_sig = tk.StringVar(value=LIST['result']), [None]
 
 
 def list_now():
@@ -1481,19 +1483,6 @@ def open_register_folder():
 ld = tk.Frame(d1, bg='white'); ld.pack(fill='x', pady=(8, 0))
 ttk.Button(ld, text='Save', command=save).pack(side='left'); ttk.Button(ld, text='Download / check list now', style='Primary.TButton', command=list_now).pack(side='left', padx=8)
 ttk.Button(ld, text='Open register folder', command=open_register_folder).pack(side='left')
-d2o, d2 = make_card(bd, 'Status'); d2o.pack(fill='both', expand=True, padx=12, pady=(6, 10))
-tk.Label(d2, textvariable=list_status, bg='white', fg=INK, font=FN, justify='left', wraplength=1000).pack(anchor='w', pady=(0, 6))
-lvbox = tk.Text(d2, height=10, font=('Consolas', 10), bg='#f6f6f6', fg=INK, relief='flat', bd=0, padx=10, pady=8, state='disabled'); lvbox.pack(fill='both', expand=True)
-
-
-def show_leavers():
-    lv = sorted(((e, k) for k, e in LIST['emp'].items() if e and e < date.today()), reverse=True)
-    lines = [f'{len(lv)} employees with a service end date before today ({date.today():%d %b %Y}):' if LIST['emp'] else 'No employee list loaded yet.', '']
-    lines += [f'{k:<14}{e:%d %b %Y}' for e, k in lv[:200]]
-    if len(lv) > 200: lines.append(f'... and {len(lv) - 200} more')
-    lvbox.config(state='normal'); lvbox.delete('1.0', 'end'); lvbox.insert('end', '\n'.join(lines)); lvbox.config(state='disabled')
-
-
 # ================================================================ Mail Test tab: read the Outlook mailbox (READ ONLY - nothing is deleted / moved / replied / marked as read)
 mt_box, mt_n, mt_save = tk.StringVar(value='td.timeoffice@servis.com'), tk.StringVar(value='30'), tk.BooleanVar(value=False)
 MT_DIR, mt_res = os.path.join(APP, 'MailTest'), queue.Queue()
@@ -1789,53 +1778,158 @@ def rep_timer_update():
     else: rep_timer_txt.set('Automatic update is switched off')
 
 
-# ================================================================ Verification Reports tab (continued): punch logs
-def save_as(title, name, ext):
-    return filedialog.asksaveasfilename(title=title, initialfile=name, defaultextension=ext, filetypes=[(ext.upper().strip('.') + ' file', '*' + ext)])
+# ================================================================ Dashboard tab: live mails of the Outlook mailbox (READ ONLY - nothing is deleted, moved, answered or marked as read)
+LEAVE_WORDS = ('leave', 'absent', 'chutti', 'lwp', 'sick', 'half day', 'casual', 'annual', 'medical')         # a mail with one of these words (subject / start of text) is shown as Leave
+ROSTER_WORDS = ('roster', 'rooster', 'duty chart', 'shift schedule')                                          # ... in the subject or an attachment name = Roster
+XL_EXT = ('.xlsx', '.xls', '.xlsm', '.csv')
+DASH = {'q': queue.Queue(), 'wake': threading.Event(), 'seen': set(), 'first': True, 'live': True, 'force': False, 'status': ('Starting ...', MUTED)}
+dstyle = ttk.Style(); dstyle.configure('Dash.Treeview', rowheight=26, font=('Segoe UI', 9), fieldbackground='white', background='white', bordercolor=LINE)
+dstyle.configure('Dash.Treeview.Heading', font=('Segoe UI', 9, 'bold'), background='#f1f1f1', foreground=INK, relief='flat', padding=(6, 5))
+dstyle.map('Dash.Treeview', background=[('selected', '#dbe8fb')], foreground=[('selected', INK)])
+
+dh = tk.Frame(tab_dash, bg=BG); dh.pack(fill='x', padx=12, pady=(10, 2))
+dh_l = tk.Frame(dh, bg=BG); dh_l.pack(side='left')
+tk.Label(dh_l, text='Live Mail Dashboard', font=('Segoe UI', 14, 'bold'), fg=INK, bg=BG).pack(anchor='w')
+dash_sub = tk.StringVar(value='')
+tk.Label(dh_l, textvariable=dash_sub, font=('Segoe UI', 9), fg=MUTED, bg=BG).pack(anchor='w')
+dh_r = tk.Frame(dh, bg=BG); dh_r.pack(side='right')
+dash_state = tk.Label(dh_r, text='\u25cf  Starting ...', font=('Segoe UI', 10, 'bold'), fg=MUTED, bg=BG); dash_state.pack(side='right', padx=(14, 0))
+ttk.Button(dh_r, text='Refresh now', style='Primary.TButton', command=lambda: dash_refresh()).pack(side='right')
+ttk.Checkbutton(dh_r, text='Live', variable=dash_on, style='Card.TCheckbutton', command=lambda: DASH.__setitem__('live', dash_on.get())).pack(side='right', padx=(0, 10))
+
+dc = tk.Frame(tab_dash, bg=BG); dc.pack(fill='x', padx=12, pady=(2, 4))
+for _t, _v, _w in (('Mailbox', dash_box, 30), ('Refresh every (sec)', dash_sec, 6), ('Look back (days)', dash_days, 5)):
+    tk.Label(dc, text=_t, font=FN, fg=MUTED, bg=BG).pack(side='left', padx=(0, 6)); ttk.Entry(dc, textvariable=_v, width=_w, justify='center' if _w < 10 else 'left').pack(side='left', padx=(0, 16))
+ttk.Button(dc, text='Save', command=lambda: save()).pack(side='left')
+
+dcols = tk.Frame(tab_dash, bg=BG); dcols.pack(fill='both', expand=True, padx=12, pady=(4, 10))
+for _c in range(3): dcols.columnconfigure(_c, weight=1, uniform='dash')
+dcols.rowconfigure(0, weight=1)
+DT = {}                                                                          # key -> {'tree', 'badge', 'foot'}
 
 
-# ---- attendance punch logs: every punch of every machine
-p1o, p1 = make_card(br, 'Attendance punch logs  (every punch of every machine - also sent by e-mail as an Excel file)'); p1o.pack(fill='x', padx=12, pady=6)
-pg_from, pg_to, pg_mach, pg_id, pg_info = tk.StringVar(value=f'{date.today() - timedelta(days=30):%d-%m-%Y}'), tk.StringVar(value=f'{date.today():%d-%m-%Y}'), tk.StringVar(value='All machines'), tk.StringVar(), tk.StringVar()
-pgb = tk.Frame(p1, bg='white'); pgb.pack(fill='x')
-lbl(pgb, 'From').pack(side='left'); ttk.Entry(pgb, textvariable=pg_from, width=12, justify='center').pack(side='left', padx=(6, 12))
-lbl(pgb, 'To').pack(side='left'); ttk.Entry(pgb, textvariable=pg_to, width=12, justify='center').pack(side='left', padx=(6, 12))
-lbl(pgb, 'Machine').pack(side='left'); pg_cb = ttk.Combobox(pgb, textvariable=pg_mach, width=16, state='readonly', postcommand=lambda: pg_cb.config(values=['All machines'] + [r['name'].get().strip() for r in mrows if r['name'].get().strip()]))
-pg_cb.pack(side='left', padx=(6, 12))
-lbl(pgb, 'Employee ID', fg=INK, font=FB).pack(side='left'); pg_en = ttk.Entry(pgb, textvariable=pg_id, width=14); pg_en.pack(side='left', padx=(6, 12)); pg_en.bind('<Return>', lambda _e: show_punches())
+def dash_card(col, key, title, sub, accent, columns):
+    outer = tk.Frame(dcols, bg='white', highlightthickness=1, highlightbackground=LINE); outer.grid(row=0, column=col, sticky='nsew', padx=(0 if col == 0 else 8, 0))
+    tk.Frame(outer, bg=accent, height=4).pack(fill='x')
+    hd = tk.Frame(outer, bg='white'); hd.pack(fill='x', padx=12, pady=(10, 0))
+    tk.Label(hd, text=title, font=('Segoe UI', 11, 'bold'), fg=INK, bg='white').pack(side='left')
+    badge = tk.Label(hd, text='0', font=('Segoe UI', 10, 'bold'), fg='white', bg=accent, padx=12, pady=1); badge.pack(side='right')
+    tk.Label(outer, text=sub, font=('Segoe UI', 8), fg=MUTED, bg='white', anchor='w', justify='left', wraplength=330).pack(fill='x', padx=12, pady=(0, 6))
+    wrap = tk.Frame(outer, bg='white'); wrap.pack(fill='both', expand=True, padx=8)
+    tv = ttk.Treeview(wrap, columns=[c[0] for c in columns], show='headings', style='Dash.Treeview')
+    for k, t, w, st in columns: tv.heading(k, text=t); tv.column(k, width=w, anchor='w', stretch=st)
+    sc = ttk.Scrollbar(wrap, orient='vertical', command=tv.yview); tv.configure(yscrollcommand=sc.set); sc.pack(side='right', fill='y'); tv.pack(side='left', fill='both', expand=True)
+    tv.tag_configure('odd', background='#f8f9fb'); tv.tag_configure('unread', font=('Segoe UI', 9, 'bold')); tv.tag_configure('new', background='#e3f4e6')
+    foot = tk.Label(outer, text='', font=('Segoe UI', 8), fg=MUTED, bg='white', anchor='w'); foot.pack(fill='x', padx=12, pady=(4, 8))
+    DT[key] = {'tree': tv, 'badge': badge, 'foot': foot}
 
 
-def pg_rows():
-    try: d1_, d2_ = parse_day(pg_from.get()), parse_day(pg_to.get())
-    except ValueError as e: messagebox.showerror('Date', str(e)); return None
-    try: return query_punches(d1_, d2_, '' if pg_mach.get() == 'All machines' else pg_mach.get(), pg_id.get())
-    except Exception as e: messagebox.showerror('Punch logs', str(e)); return None
+dash_card(0, 'pending', 'Pending Mails', 'All unread mails waiting in the inbox - newest first.', PRIMARY,
+          (('time', 'Received', 78, False), ('from', 'From', 110, False), ('subj', 'Subject', 160, True), ('att', 'Att', 34, False)))
+dash_card(1, 'leave', 'Leave Live', 'Leave mails as they arrive (employee ID read from the mail).', '#e08a00',
+          (('time', 'Received', 78, False), ('emp', 'Emp ID', 62, False), ('from', 'From', 96, False), ('subj', 'Subject', 120, True), ('st', 'Status', 56, False)))
+dash_card(2, 'roster', 'Roster Uploads', 'Roster mails and their Excel files as they arrive.', GREEN,
+          (('time', 'Received', 78, False), ('from', 'From', 96, False), ('file', 'Roster file', 130, True), ('st', 'Status', 56, False)))
 
 
-def show_punches():
-    rows = pg_rows()
-    if rows is None: return
-    pg_tree.delete(*pg_tree.get_children())
-    for r in rows[::-1][:2000]: pg_tree.insert('', 'end', values=(r[2], r[3] or r[2], r[1], r[4], r[5]))
-    pg_info.set(f'{len(rows)} punches' + ('  (newest 2000 shown - the Excel file has all)' if len(rows) > 2000 else ''))
+def dash_refresh():
+    if save(): DASH['force'] = True; DASH['wake'].set()
 
 
-def dl_punches():
-    rows = pg_rows()
-    if rows is None: return
-    p = save_as('Save punch logs', f'Punch_Logs_{date.today():%Y-%m-%d}.xlsx', '.xlsx')
-    if p:
-        try: log(f'Punch logs saved: {p} ({export_punches(p, rows)} punches)')
-        except Exception as e: messagebox.showerror('Punch logs', str(e))
+def dash_info(m):
+    """One mail -> dict. Only reads."""
+    subj, sender = (m.Subject or ''), (m.SenderName or '')
+    try: ts = f'{m.ReceivedTime:%d %b %H:%M}'
+    except Exception: ts = 'n/a'
+    names = []
+    try: names = [m.Attachments.Item(i).FileName for i in range(1, min(m.Attachments.Count, 15) + 1)]
+    except Exception: pass
+    body = ' '.join((m.Body or '')[:600].split())
+    low_s, low_n, low_b = subj.lower(), ' '.join(names).lower(), body[:300].lower()
+    roster = any(w in low_s or w in low_n for w in ROSTER_WORDS)
+    leave = (not roster) and any(w in low_s or w in low_b for w in LEAVE_WORDS)
+    ids = re.findall(r'\b\d{5,7}\b', subj + ' ' + body[:300])
+    xl = [n for n in names if n.lower().endswith(XL_EXT)]
+    return {'id': m.EntryID, 'time': ts, 'from': sender, 'subj': subj, 'att': str(len(names)) if names else '', 'unread': bool(m.UnRead),
+            'emp': ids[0] if ids else '-', 'file': (xl[0] if xl else (names[0] if names else '-')), 'leave': leave, 'roster': roster}
 
 
-ttk.Button(pgb, text='Show', style='Primary.TButton', command=show_punches).pack(side='left'); ttk.Button(pgb, text='Download punch logs (Excel)', command=dl_punches).pack(side='left', padx=8)
-tk.Label(pgb, textvariable=pg_info, bg='white', fg=MUTED, font=('Segoe UI', 9)).pack(side='left', padx=8)
-pgw = tk.Frame(p1, bg='white'); pgw.pack(fill='x', pady=(8, 0))
-pg_cols = (('id', 'Ac-No', 110), ('name', 'Name', 200), ('time', 'Time', 170), ('machine', 'Machine', 150), ('mode', 'Verify Mode', 110))
-pg_tree = ttk.Treeview(pgw, columns=[c[0] for c in pg_cols], show='headings', height=7)
-for k, t, w in pg_cols: pg_tree.heading(k, text=t); pg_tree.column(k, width=w, anchor='w')
-pg_sc = ttk.Scrollbar(pgw, orient='vertical', command=pg_tree.yview); pg_tree.configure(yscrollcommand=pg_sc.set); pg_tree.pack(side='left', fill='x', expand=True); pg_sc.pack(side='right', fill='y')
+def dash_fetch(mailbox, days):
+    try:
+        import pythoncom
+        from win32com.client import Dispatch
+    except ImportError: return {'err': 'pywin32 is not installed on this PC (needed for Outlook): pip install pywin32'}
+    try: import win32timezone                                                    # only needed to read the mail dates
+    except ImportError: pass
+    pythoncom.CoInitialize()
+    try:
+        ns = Dispatch('Outlook.Application').GetNamespace('MAPI')
+        inbox = mt_inbox(ns, mailbox, [])
+
+        def rows(flt, cap):
+            its = inbox.Items; its.Sort('[ReceivedTime]', True); out = []
+            for m in its.Restrict(flt):
+                if len(out) >= cap: break
+                try:
+                    if m.Class == 43: out.append(dash_info(m))
+                except Exception: continue
+            return out
+
+        pending = rows('[UnRead] = True', 300)
+        recent = rows("[ReceivedTime] >= '" + (datetime.now() - timedelta(days=days)).strftime('%m/%d/%Y %I:%M %p') + "'", 400)
+        return {'err': '', 'time': datetime.now(), 'pending': pending, 'leave': [r for r in recent if r['leave']], 'roster': [r for r in recent if r['roster']], 'folder': str(inbox.FolderPath), 'days': days}
+    except Exception as e: return {'err': f'Outlook: {e}  (Outlook desktop must be installed and open on this PC)'}
+    finally: pythoncom.CoUninitialize()
+
+
+def dash_loop():
+    DASH['wake'].wait(5)
+    while True:
+        DASH['wake'].clear()
+        try:
+            if DASH['live'] or DASH['force']:
+                DASH['force'] = False
+                DASH['q'].put(dash_fetch(str(cfg.get('dash_box') or '').strip(), max(1, int(cfg.get('dash_days') or 7))))
+        except Exception as e: DASH['q'].put({'err': str(e)})
+        DASH['wake'].wait(max(15, int(cfg.get('dash_sec') or 60)))
+
+
+def dash_fill(key, rows, cols):
+    d = DT[key]; tv = d['tree']; tv.delete(*tv.get_children())
+    for i, r in enumerate(rows):
+        tags = (['odd'] if i % 2 else []) + (['unread'] if r['unread'] else []) + (['new'] if r['id'] in DASH['new'] else [])
+        tv.insert('', 'end', values=[r[c] if c != 'st' else ('Unread' if r['unread'] else 'Read') for c in cols], tags=tags)
+    d['badge'].config(text=str(len(rows)))
+
+
+def dash_drain():
+    res = None
+    while not DASH['q'].empty(): res = DASH['q'].get()
+    if res is None: return
+    if res.get('err'):
+        DASH['status'] = ('\u25cf  ' + res['err'][:90], ERROR_RED); return
+    ids = {r['id'] for k in ('pending', 'leave', 'roster') for r in res[k]}
+    DASH['new'] = set() if DASH['first'] else ids - DASH['seen']
+    DASH['first'] = False; DASH['seen'] |= ids
+    if DASH['new']: log(f'Dashboard: {len(DASH["new"])} new mail(s)')
+    dash_fill('pending', res['pending'], ('time', 'from', 'subj', 'att'))
+    dash_fill('leave', res['leave'], ('time', 'emp', 'from', 'subj', 'st'))
+    dash_fill('roster', res['roster'], ('time', 'from', 'file', 'st'))
+    DT['pending']['foot'].config(text=f'{len(res["pending"])} unread  |  updated {res["time"]:%H:%M:%S}')
+    DT['leave']['foot'].config(text=f'last {res["days"]} days  |  {sum(1 for r in res["leave"] if r["unread"])} unread  |  updated {res["time"]:%H:%M:%S}')
+    DT['roster']['foot'].config(text=f'last {res["days"]} days  |  {sum(1 for r in res["roster"] if r["unread"])} unread  |  updated {res["time"]:%H:%M:%S}')
+    dash_sub.set(f'{res["folder"]}   |   leave words and roster words are detected from the subject / attachment names')
+    DASH['status'] = ('\u25cf  LIVE  ' + f'{res["time"]:%H:%M:%S}', GREEN)
+
+
+DASH['new'] = set()
+
+
+def dash_state_update():
+    txt, col = DASH['status']
+    if not DASH['live'] and not txt.startswith('\u25cf  Outlook') : txt, col = '\u25cf  PAUSED', MUTED
+    dash_state.config(text=txt, fg=col)
+
 
 # ================================================================ Email tab
 e1o, e1 = make_card(bm, 'Automatic daily e-mail'); e1o.pack(fill='x', padx=12, pady=(10, 6))
@@ -1957,19 +2051,14 @@ def poll():
         for lb_, v_ in zip(r['cnt'], info_vals(ip)): lb_.config(text=v_)
     run = bool(auto_t[0] and auto_t[0].is_alive() and not STOP.is_set())
     pill.config(text='\u25cf  RUNNING' if run else '\u25cf  STOPPED', bg=PRIMARY if run else '#eeeeee', fg='white' if run else INK)
-    list_status.set(f'{LIST["result"]}\nLast update: {LIST["time"]}' + (f'   |   next download {datetime.fromtimestamp(LIST["next"]):%H:%M}' if LIST['next'] > time.time() else '') + f'   |   {LIST["cols"] or "columns not detected yet"}'
-                    + (f'\nRegister saved: {REG["file"]}' if REG['file'] else ''))
-    sig = (LIST['time'], date.today(), LIST['result'])
-    if sig != lv_sig[0]: lv_sig[0] = sig; show_leavers()
-    mstat.set(MAIL['status'] + (f'   |   daily e-mail at {cfg["mail_time"]}' + (' - already sent today' if cfg.get('mail_last') == date.today().isoformat() else '') if cfg.get('mail_on') else '   |   automatic e-mail is off'))
-    rep_timer_update()
+    rep_timer_update(); dash_drain(); dash_state_update()
     root.after(500, poll)
 
 
 root.protocol('WM_DELETE_WINDOW', lambda: (root.iconify(), log('The window cannot be closed - it was minimized. To exit use the Exit button (password).')))
 if ask_password('Enter the password to open the program', login=True):
     root.deiconify(); set_lock(True)
-    for _fn in (status_loop, mail_loop, reports_loop): threading.Thread(target=_fn, daemon=True).start()
+    for _fn in (status_loop, mail_loop, reports_loop, dash_loop): threading.Thread(target=_fn, daemon=True).start()
     load_cached_list()
     poll(); root.mainloop()
 else:
