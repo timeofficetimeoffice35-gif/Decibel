@@ -2430,8 +2430,9 @@ def dash_loop():
 
 def dash_fill_unread(rows):
     unread_tv.delete(*unread_tv.get_children())
+    DASH['rows'] = {r['id']: r for r in rows}
     for i, r in enumerate(rows):
-        unread_tv.insert('', 'end', values=[r['time'], r['from'], r['subj'], r['att']], tags=(['odd'] if i % 2 else []) + (['new'] if r['id'] in DASH['new'] else []))
+        unread_tv.insert('', 'end', iid=r['id'], values=[r['time'], r['from'], r['subj'], r['att']], tags=(['odd'] if i % 2 else []) + (['new'] if r['id'] in DASH['new'] else []))
     unread_badge.config(text=str(len(rows)))
 
 
@@ -2453,6 +2454,9 @@ def dash_drain():
     dash_draw_static()
     for k in MODULES:                                                               # new mail of a module -> the mail goes into the Email Replies box
         if any(r['id'] in DASH['new'] for r in res[k]): dash_fire(k)
+    for k in ('leave', 'cpl'):                                                      # new unread Leave / CPL mail -> LeaveUplift (preview + Yes, or straight away with Auto-post)
+        for r in res[k]:
+            if r['id'] in DASH['new'] and r.get('unread'): lu_enqueue(k, r)
     dash_sub.set(f'{res["folder"]}   |   modules are detected from the mail subject / attachment names')
     DASH['status'] = ('\u25cf  LIVE  ' + f'{res["time"]:%H:%M:%S}', GREEN)
 
@@ -2461,6 +2465,246 @@ def dash_state_update():
     txt, col = DASH['status']
     if not DASH['live'] and not txt.startswith('\u25cf  Outlook'): txt, col = '\u25cf  PAUSED', MUTED
     dash_state.config(text=txt if len(txt) <= 40 else txt[:39] + '\u2026', fg=col)                 # a long error never pushes the Login button out (full text: log)
+
+
+# ================================================================ LeaveUplift backend: Simple Leaves Posting + CPL Posting
+# BOTH modules post through the SAME Decibel page: https://mydecibel.com/TMS/LeaveUplift.aspx  (Client list -> paste box -> Post button).
+# Mail (Excel / CSV attachment) -> rows in the 11 LeaveUplift columns -> preview / confirm -> paste into the box -> Post.
+#   Simple Leaves : the leave type comes from the Excel (optionally mapped with 'lu_type_map' in config.json)
+#   CPL           : the leave type is always 'lu_cpl_type' (default CPL)
+LU_URL = 'https://mydecibel.com/TMS/LeaveUplift.aspx'
+LU_COLS = ('EmployeeIndex', 'EmployeeId', 'LeaveType', 'FromDate', 'ToDate', 'TotalDays', 'Remarks', 'Address', 'ContactNo', 'ContactPerson', 'UserId')      # the order the page wants
+for _k, _v in (('lu_auto', False), ('lu_cpl_type', 'CPL'), ('lu_userid', ''), ('lu_date_fmt', '%d-%b-%Y'), ('lu_type_map', {}), ('lu_mark_read', False)): cfg.setdefault(_k, _v)
+LU_DONE_FILE, LU_LOG_FILE = os.path.join(APP, 'leaveuplift_done.json'), os.path.join(APP, 'leaveuplift_log.csv')
+LU_UI, LU_LOCK = queue.Queue(), threading.Lock()
+LU_HEAD = {'EmployeeIndex': ('employeeindex', 'employee index', 'emp index'),                                   # Excel header names (exact match, case / spaces ignored, any column order)
+           'EmployeeId': ('employeeid', 'employee id', 'emp id', 'empid', 'emp code', 'employee code', 'emp no', 'employee no', 'emp. id', 'staff id'),
+           'LeaveType': ('leavetype', 'leave type', 'type', 'leave'),
+           'FromDate': ('fromdate', 'from date', 'from', 'start date', 'start', 'leave from'),
+           'ToDate': ('todate', 'to date', 'to', 'end date', 'end', 'leave to'),
+           'TotalDays': ('totaldays', 'total days', 'days', 'no of days', 'no. of days'),
+           'Remarks': ('remarks', 'remark', 'reason', 'comments'),
+           'Address': ('address',), 'ContactNo': ('contactno', 'contact no', 'contact number', 'phone', 'mobile'), 'ContactPerson': ('contactperson', 'contact person')}
+
+
+def lu_norm(s): return ' '.join(str(s if s is not None else '').lower().split())
+
+
+def lu_cell(v):
+    """One cell as clean text (no tabs / line breaks - they would shift the columns in the paste box; 12345.0 -> 12345)."""
+    if v is None: return ''
+    if isinstance(v, float) and v == int(v): v = int(v)
+    return ' '.join(str(v).split())
+
+
+def lu_rows_from_sheet(raw, kind):
+    """Excel / CSV bytes -> ([rows in the 11 LeaveUplift columns], [problems]). kind = 'leave' | 'cpl'. Raises ValueError if no header row with Employee ID + From Date is found."""
+    for sheet in read_sheets(raw):
+        for i, row in enumerate(sheet[:30]):
+            h, col = [lu_norm(c) for c in row], {}
+            for key, names in LU_HEAD.items():
+                for j, t in enumerate(h):
+                    if t in names: col.setdefault(key, j); break
+            if 'EmployeeId' not in col or 'FromDate' not in col: continue
+            if kind == 'leave' and 'LeaveType' not in col: continue
+            out, bad, fmt = [], [], cfg.get('lu_date_fmt') or '%d-%b-%Y'
+            uid = (cfg.get('lu_userid') or cfg.get('dc_user') or '').strip()
+            for n, r in enumerate(sheet[i + 1:], i + 2):
+                rv = lambda k: (r[col[k]] if k in col and col[k] < len(r) else None)
+                eid = lu_cell(rv('EmployeeId'))
+                if not eid and rv('FromDate') in (None, ''): continue                                             # empty line
+                try:
+                    if not eid: raise ValueError('Employee ID is empty')
+                    d1 = parse_date(rv('FromDate'))
+                    if d1 is None: raise ValueError(f'From date "{rv("FromDate")}" is not a date')
+                    d2 = parse_date(rv('ToDate')) if rv('ToDate') not in (None, '') else d1                           # no To date = one day
+                    if d2 is None: raise ValueError(f'To date "{rv("ToDate")}" is not a date')
+                    if d2 < d1: raise ValueError('To date is before From date')
+                    lt = (cfg.get('lu_cpl_type') or 'CPL') if kind == 'cpl' else lu_cell(rv('LeaveType'))
+                    lt = (cfg.get('lu_type_map') or {}).get(lt.lower(), lt)
+                    if not lt: raise ValueError('Leave type is empty')
+                    out.append([lu_cell(rv('EmployeeIndex')), eid, lt, d1.strftime(fmt), d2.strftime(fmt), lu_cell(rv('TotalDays')) or str((d2 - d1).days + 1),
+                                lu_cell(rv('Remarks')), lu_cell(rv('Address')), lu_cell(rv('ContactNo')), lu_cell(rv('ContactPerson')), uid])
+                except ValueError as e: bad.append(f'row {n}: {e}')
+            return out, bad
+    raise ValueError('header row not found - the Excel needs at least the columns Employee ID and From Date' + (' and Leave Type' if kind == 'leave' else ''))
+
+
+def lu_text(rows): return '\r\n'.join('\t'.join(r) for r in rows)                                                 # exactly what Excel puts on the clipboard
+
+
+def lu_log(kind, subj, n, ok, msg):
+    try:
+        new = not os.path.isfile(LU_LOG_FILE)
+        with open(LU_LOG_FILE, 'a', newline='', encoding='utf-8-sig') as f:
+            w = csv.writer(f)
+            if new: w.writerow(['Time', 'Module', 'Mail subject', 'Rows', 'Result', 'Page message'])
+            w.writerow([datetime.now().strftime('%Y-%m-%d %H:%M:%S'), 'CPL' if kind == 'cpl' else 'Simple Leaves', subj, n, {True: 'POSTED', False: 'FAILED', None: 'NOT CONFIRMED'}[ok], msg])
+    except OSError: pass
+
+
+_LU_BAD = ('error', 'invalid', 'failed', 'not found', 'already', 'cannot', 'can not', 'mismatch', 'wrong', 'not posted', 'exception', 'does not', 'not valid', 'duplicate')
+_LU_GOOD = ('success', 'posted', 'uploaded', 'saved', 'inserted', 'updated', 'processed', 'completed')
+
+
+def lu_post(rows, url=None, manual=True):
+    """The LeaveUplift page itself: log in, Client = Service Tyres, paste the rows into the box, press Post -> (ok, page message).
+    ok = True (page says success) / False (page says error) / None (the page gave no clear answer - look at last_leaveuplift.html)."""
+    url, who = url or LU_URL, (cfg.get('dc_user', ''), cfg.get('dc_pass', ''))
+    if not all(who): raise ValueError('enter the Decibel User ID and Password in the Login window')
+    if not manual and LIST.get('refused') == who: raise LoginFailed('this Decibel login was refused earlier - correct it in the Login window (a wrong password is not sent again)')
+    ses = DcSession(*who); ses.timeout = 180
+    has_login = lambda: _dc_has_login(ses.page, ses.url)
+
+    def dump(why):
+        try:
+            with open(os.path.join(APP, 'last_leaveuplift.html'), 'w', encoding='utf-8') as f: f.write(f'<!-- {why} -->\n{ses.page}')
+        except OSError: pass
+
+    ses.go(url)
+    if has_login():                                                                    # same login steps as the report downloads
+        ses.login_on(1); ses.go(url)
+        if has_login():
+            ses.go(cfg.get('login_url') or LOGIN_URL)
+            if has_login(): ses.login_on(1)
+            ses.go(url)
+    if has_login(): LIST['refused'] = who; dump('still on the login page'); raise LoginFailed('Decibel login failed - check the User ID / password')
+
+    def find():
+        f = next((f for f in _dc_forms(ses.page) if any(e['t'] == 'textarea' and e.get('n') for e in f['els'])), None)
+        if f is None: dump('LeaveUplift form not found'); raise ValueError('LeaveUplift page not recognised (no paste box found) - saved as last_leaveuplift.html in the EnrollSync settings folder')
+        ta = next(e['n'] for e in f['els'] if e['t'] == 'textarea' and e.get('n'))
+        sel = next((e for e in f['els'] if e['t'] == 'select' and e.get('n') and any(CLIENT_RE.search(' '.join(tx.lower().split())) for _, tx, _ in e['opts'])), None)
+        if sel is None: dump('client not in the list'); raise ValueError('client "Service Tyres Private Limited" not in the Client list')
+        cv, on = next((v, s) for v, tx, s in sel['opts'] if CLIENT_RE.search(' '.join(tx.lower().split())))
+        return f, ta, sel['n'], cv, on, urllib.parse.urljoin(ses.url, f['action'])
+
+    form, ta, sn, cv, on, action = find()
+    if not on:                                                                         # choose the client: the page may reload itself here
+        ses.go(action, _dc_payload(form, {sn: cv, '__EVENTTARGET': sn, '__EVENTARGUMENT': ''}))
+        form, ta, sn, cv, on, action = find()
+    btn = next((e for e in form['els'] if e['t'] in ('submit', 'image', 'button') and e.get('n') and not e.get('dis')
+                and (re.search(r'\bpost\b', ' '.join((e.get('v') or '', e.get('x') or '')).lower()) or (e['n'] or '').lower().endswith('post'))), None)
+    if btn is None: dump('Post button not found'); raise ValueError('the Post button was not found on the LeaveUplift page - saved as last_leaveuplift.html')
+    before = set(re.split(r'(?<=[.!?])\s+', _dc_plain(ses.page)))
+    ses.go(action, _dc_payload(form, {sn: cv, ta: lu_text(rows), '__EVENTTARGET': '', '__EVENTARGUMENT': ''}, btn['n']))          # Post (pressed once)
+    dump(f'{len(rows)} row(s) posted')
+    alerts = [htmllib.unescape(m[1]).strip() for m in re.findall(r"alert\(\s*(['\"])(.*?)\1\s*\)", ses.page, re.S)]          # ASP.NET often answers with a JavaScript alert
+    new = [s for s in re.split(r'(?<=[.!?])\s+', _dc_plain(ses.page)) if s and s not in before]
+    msg = ' | '.join(alerts + new)[:400] or 'the page showed no message (see last_leaveuplift.html)'
+    low = msg.lower()
+    return (False if any(w in low for w in _LU_BAD) else True if any(w in low for w in _LU_GOOD) else None), msg
+
+
+def lu_read_mail(entry_id):
+    """Outlook (COM, own thread): subject + the Excel / CSV attachments of one mail -> (subject, [(file name, bytes)]). Nothing in the mailbox is changed."""
+    import pythoncom
+    from win32com.client import Dispatch
+    pythoncom.CoInitialize(); tmp = tempfile.mkdtemp(prefix='lu_'); files = []
+    try:
+        m = Dispatch('Outlook.Application').GetNamespace('MAPI').GetItemFromID(entry_id)
+        for i in range(1, m.Attachments.Count + 1):
+            a = m.Attachments.Item(i); nm = str(a.FileName)
+            if nm.lower().endswith(XL_EXT):
+                p = os.path.join(tmp, f'{i}_{re.sub(r"[^A-Za-z0-9._ -]", "_", nm)}'); a.SaveAsFile(p)
+                with open(p, 'rb') as f: files.append((nm, f.read()))
+        return str(m.Subject or ''), files
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+        try: pythoncom.CoUninitialize()
+        except Exception: pass
+
+
+def lu_mark_read(entry_id):
+    import pythoncom
+    from win32com.client import Dispatch
+    pythoncom.CoInitialize()
+    try:
+        m = Dispatch('Outlook.Application').GetNamespace('MAPI').GetItemFromID(entry_id); m.UnRead = False; m.Save()
+    except Exception as e: log(f'LeaveUplift: could not mark the mail as read ({e})')
+    finally:
+        try: pythoncom.CoUninitialize()
+        except Exception: pass
+
+
+def lu_job(job):
+    """Thread: read the mail, build the rows, hand them to the window (preview / confirm)."""
+    try:
+        subj, files = lu_read_mail(job['id']); rows, problems = [], []
+        if not files: problems.append('no Excel / CSV attachment in this mail')
+        for name, raw in files:
+            try: r, p = lu_rows_from_sheet(raw, job['kind']); rows += r; problems += [f'{name}: {x}' for x in p]
+            except Exception as e: problems.append(f'{name}: {e}')
+        LU_UI.put((job, subj, rows, problems))
+    except Exception as e: log(f'LeaveUplift: mail could not be read ({e})')
+
+
+def lu_enqueue(kind, r, manual=False):
+    """kind = 'leave' | 'cpl'; r = a mail row of the dashboard."""
+    threading.Thread(target=lu_job, args=({'id': r['id'], 'kind': kind, 'manual': manual},), daemon=True).start()
+
+
+def lu_post_thread(job, subj, rows):
+    kind = job['kind']; mod = 'CPL' if kind == 'cpl' else 'Simple Leaves'
+    with LU_LOCK:                                                                      # one post at a time
+        try: ok, msg = lu_post(rows, manual=job.get('manual', False))
+        except Exception as e: ok, msg = False, str(e)
+    lu_log(kind, subj, len(rows), ok, msg)
+    log(f'LeaveUplift [{mod}] {len(rows)} row(s) from "{subj}": ' + {True: 'POSTED', False: 'FAILED', None: 'NOT CONFIRMED - check the result in Decibel'}[ok] + f' - {msg}')
+    if ok is not False:
+        done = load_json(LU_DONE_FILE, {}); done[job['id']] = datetime.now().strftime('%Y-%m-%d %H:%M:%S'); save_json(LU_DONE_FILE, done)
+        if cfg.get('lu_mark_read'): lu_mark_read(job['id'])
+
+
+# ---- LeaveUplift UI
+def lu_preview(mod, subj, rows, problems, again):
+    t = f'{mod}\nMail: {subj}\n\n{len(rows)} row(s) will be posted to LeaveUplift (Client: Service Tyres Private Limited):\n\n'
+    t += '\n'.join(f'  {r[1]}   {r[2]}   {r[3]} to {r[4]}   {r[5]} day(s)' for r in rows[:15]) + (f'\n  ... and {len(rows) - 15} more' if len(rows) > 15 else '')
+    if problems: t += f'\n\n{len(problems)} row(s) will be SKIPPED:\n' + '\n'.join('  ' + p for p in problems[:8])
+    if again: t += '\n\nWARNING: this mail was already posted before.'
+    return t + '\n\nPost now?'
+
+
+def lu_poll():
+    """Called by the window timer: one finished mail at a time -> preview / confirm (or post straight away when Auto-post is on and everything is clean)."""
+    try: job, subj, rows, problems = LU_UI.get_nowait()
+    except queue.Empty: return
+    mod = 'CPL Posting' if job['kind'] == 'cpl' else 'Simple Leaves Posting'
+    if not rows:
+        log(f'LeaveUplift [{mod}] "{subj}": nothing to post - ' + '; '.join(problems[:3]))
+        if job.get('manual'): messagebox.showwarning(mod, 'Nothing to post.\n\n' + '\n'.join(problems[:8]))
+        return
+    again = job['id'] in load_json(LU_DONE_FILE, {})
+    if cfg.get('lu_auto') and not problems and not again and not job.get('manual'): go = True
+    else: go = messagebox.askyesno(mod, lu_preview(mod, subj, rows, problems, again))
+    if go: threading.Thread(target=lu_post_thread, args=(job, subj, rows), daemon=True).start()
+    else: log(f'LeaveUplift [{mod}] "{subj}": cancelled - nothing was posted')
+
+
+# ---- LeaveUplift controls on the Dashboard strip
+lu_auto_v = tk.BooleanVar(value=bool(cfg.get('lu_auto')))
+
+
+def lu_auto_changed():
+    cfg['lu_auto'] = lu_auto_v.get(); save_json(CFG_FILE, cfg)
+    log('LeaveUplift auto-post is ' + ('ON: new Leave / CPL mails with a clean Excel are posted without asking' if cfg['lu_auto'] else 'OFF: every post is shown first and needs a click on Yes'))
+
+
+def lu_post_selected():
+    sel = unread_tv.selection()
+    if not sel or sel[0] not in DASH.get('rows', {}): messagebox.showinfo('LeaveUplift', 'Click one mail in the Unread Mails list first.'); return
+    r = DASH['rows'][sel[0]]
+    if r.get('cpl'): kind = 'cpl'
+    elif r.get('leave'): kind = 'leave'
+    else:
+        a = messagebox.askyesnocancel('LeaveUplift', 'This mail was not recognised as a leave mail.\n\nYes = post it as CPL\nNo = post it as Simple Leaves\nCancel = do nothing')
+        if a is None: return
+        kind = 'cpl' if a else 'leave'
+    lu_enqueue(kind, r, manual=True); log(f'LeaveUplift: reading "{r["subj"]}" ...')
+
+
+ttk.Checkbutton(dc, text='Auto-post to LeaveUplift', variable=lu_auto_v, style='Card.TCheckbutton', command=lu_auto_changed).pack(side='left', padx=(16, 0))
+ttk.Button(dc, text='Post selected mail \u2192 LeaveUplift', command=lu_post_selected).pack(side='left', padx=(10, 0))
 
 
 # ================================================================ Email tab
@@ -2633,7 +2877,7 @@ def poll():
         for lb_, v_ in zip(r['cnt'], info_vals(ip)): lb_.config(text=v_)
     run = bool(auto_t[0] and auto_t[0].is_alive() and not STOP.is_set())
     pill.config(text='\u25cf  RUNNING' if run else '\u25cf  STOPPED', bg=PRIMARY if run else '#eeeeee', fg='white' if run else INK)
-    rep_timer_update(); dash_drain(); dash_state_update()
+    rep_timer_update(); dash_drain(); dash_state_update(); lu_poll()
     if tick[0] % 4 == 1: board_update()
     root.after(500, poll)
 
