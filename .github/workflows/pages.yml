@@ -15,17 +15,30 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Job 1: site banao aur artifact upload karo
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python pack.py
+      # agar pack.py ne "site" folder nahi banaya ya wo khali hai to yahin saaf error aa jaye
+      - name: Check site folder
+        run: |
+          test -d site || { echo "ERROR: 'site' folder nahi bana - pack.py ka output check karein"; exit 1; }
+          test -n "$(ls -A site)" || { echo "ERROR: 'site' folder khali hai"; exit 1; }
+          ls -la site
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+
+  # Job 2: alag job mein deploy (artifact upload hone ke baad hi chalta hai)
   deploy:
+    needs: build
     runs-on: ubuntu-latest
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
-      - uses: actions/checkout@v4
-      - run: python pack.py
-      - uses: actions/configure-pages@v5
-      - uses: actions/upload-pages-artifact@v5
-        with:
-          path: site
       - id: deployment
         uses: actions/deploy-pages@v5
