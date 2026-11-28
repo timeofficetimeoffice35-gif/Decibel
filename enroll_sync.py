@@ -2223,12 +2223,14 @@ G = {'box': {}, 'counts': {k: 0 for k in MODS}, 'status': {k: 'Idle' for k in MO
 
 
 def dash_layout(w, h):
-    """Top row: Simple Leaves, CPL.  Bottom row: Leave Deletion, Roster Updating.  Email Replies on the right, between the two rows."""
-    bw = max(150, min(w * 0.28, 205)); bh = bw * 0.60; lid = bw * 0.30; top1 = lid + 20; top2 = max(top1 + bh + 96, min(h - bh - 24, top1 + bh + 150))
+    """Three rows: Simple Leaves + CPL  /  Leave Deletion + Roster Updating  /  Email Replies in the middle at the bottom."""
+    low = h < 470                                                                          # low window: Email Replies moves between the two rows, so nothing overlaps
+    bw = max(130, min(w * 0.28, 205, (h - 56) / 1.8 if low else (h - 68) / 2.7)); bh = bw * 0.60; lid = bw * 0.30
+    top1 = lid + 20; top3 = h - bh - 24; top2 = top3 if low else (top1 + top3) / 2
     cl = lambda x: max(bw / 2 + 8, min(w - bw / 2 - 8, x))
-    left, mid, right = cl(w * 0.18), cl(w * 0.50), cl(w * 0.82)
-    G['box'] = {'leave': {'cx': left, 'top': top1}, 'cpl': {'cx': mid, 'top': top1}, 'delete': {'cx': left, 'top': top2}, 'roster': {'cx': mid, 'top': top2},
-                'reply': {'cx': right, 'top': (top1 + top2) / 2}}
+    left, right, centre = cl(w * 0.18), cl(w * (0.82 if low else 0.77)), cl(w * (0.50 if low else 0.48))
+    G['box'] = {'leave': {'cx': left, 'top': top1}, 'cpl': {'cx': right, 'top': top1}, 'delete': {'cx': left, 'top': top2}, 'roster': {'cx': right, 'top': top2},
+                'reply': {'cx': centre, 'top': (top1 + top2) / 2 if low else top3}}
     for b in G['box'].values(): b.update({'w': bw, 'h': bh, 'lid': lid})
 
 
@@ -2438,6 +2440,7 @@ def dash_drain():
     while not DASH['q'].empty(): res = DASH['q'].get()
     if res is None: return
     if res.get('err'):
+        if not DASH['status'][0].endswith(res['err'][:90]): log(f'Dashboard: {res["err"]}')
         DASH['status'] = ('\u25cf  ' + res['err'][:90], ERROR_RED); return
     ids = {r['id'] for k in ('pending',) + MODULES for r in res[k]}
     DASH['new'] = set() if DASH['first'] else ids - DASH['seen']
@@ -2457,7 +2460,7 @@ def dash_drain():
 def dash_state_update():
     txt, col = DASH['status']
     if not DASH['live'] and not txt.startswith('\u25cf  Outlook'): txt, col = '\u25cf  PAUSED', MUTED
-    dash_state.config(text=txt, fg=col)
+    dash_state.config(text=txt if len(txt) <= 40 else txt[:39] + '\u2026', fg=col)                 # a long error never pushes the Login button out (full text: log)
 
 
 # ================================================================ Email tab
