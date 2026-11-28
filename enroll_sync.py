@@ -76,7 +76,7 @@ def _default_machines():
 
 cfg = {'enroller': '', 'port': 4370, 'comm_key': 0, 'interval': 60, 'bulk': False, 'purge': True, 'machines': None,
        'list_url': 'https://mydecibel.com/EDM/Originate.aspx?AR=none&ReportIndex=278', 'login_url': 'https://bpo.mydecibel.com/login.aspx', 'list_min': 60, 'del_leavers': True, 'dc_user': 'ST.404473', 'dc_pass': 'Ahmed!@4190',
-       'backup_dir': '', 'scan_hours': 24, 'last_full': 0,
+       'backup_dir': '', 'scan_hours': 24, 'last_full': 0, 'wh_url': '', 'lb_url': '', 'rep_dir': '',
        'mail_on': True, 'mail_to': '', 'mail_server': 'smtp.gmail.com', 'mail_port': 587, 'mail_user': '', 'mail_pass': '', 'mail_time': '20:00', 'mail_last': ''}
 cfg.update(load_json(CFG_FILE, {}))
 if 'reportindex=1839' in str(cfg.get('list_url', '')).lower(): cfg['list_url'] = 'https://mydecibel.com/EDM/Originate.aspx?AR=none&ReportIndex=278'      # old Attendance Register link -> new employee report (ReportIndex=278)
@@ -1770,8 +1770,8 @@ tk.Frame(root, bg=PRIMARY, height=4).pack(fill='x')
 
 nb = ttk.Notebook(root); nb.pack(fill='both', expand=True, padx=8, pady=(4, 4))
 tab_dash, tab_data, tab_mt, tab_conn, tab_rep, tab_mail = (tk.Frame(nb, bg=BG) for _ in range(6))
-# visible tabs: Dashboard + Data (employee list) + Mail Test. Connectivity / Reports / Email frames are NOT added to the notebook (hidden); their code still runs in the background.
-for t, n in ((tab_dash, 'Dashboard'), (tab_data, 'Login'), (tab_mt, 'Mail Test')): nb.add(t, text=n)
+# visible tabs: Dashboard + Data (employee list) + Verification Reports + Mail Test. Connectivity / Email frames are NOT added to the notebook (hidden); their code still runs in the background.
+for t, n in ((tab_dash, 'Dashboard'), (tab_data, 'Login'), (tab_rep, 'Verification Reports'), (tab_mt, 'Mail Test')): nb.add(t, text=n)
 TAB = {'cur': nb.select() or nb.tabs()[0]}
 
 
@@ -1808,6 +1808,7 @@ bd = tab_data                                                                   
 S = lambda k: tk.StringVar(value=str(cfg[k])); B = lambda k: tk.BooleanVar(value=bool(cfg[k]))
 enr, interval, comm, purge_v, bulk_v = S('enroller'), S('interval'), S('comm_key'), B('purge'), B('bulk')
 list_url, list_min, del_lv, dc_user, dc_pass = S('list_url'), S('list_min'), B('del_leavers'), S('dc_user'), S('dc_pass')
+wh_url, lb_url, rep_dir = S('wh_url'), S('lb_url'), S('rep_dir')
 mail_on, mail_to, mail_server, mail_port, mail_user, mail_pass, mail_time = B('mail_on'), S('mail_to'), S('mail_server'), S('mail_port'), S('mail_user'), S('mail_pass'), S('mail_time')
 bdir = tk.StringVar(value=cfg['backup_dir'] or os.path.dirname(db_path()))
 
@@ -1924,7 +1925,7 @@ def save():
     try:
         mt = datetime.strptime(mail_time.get().strip(), '%H:%M').strftime('%H:%M')      # 8:00 is kept as 08:00
         new = dict(enroller=enr.get().strip(), interval=max(10, int(interval.get())), comm_key=int(comm.get()), bulk=bulk_v.get(), purge=purge_v.get(),
-                   list_url=list_url.get().strip(), list_min=max(1, int(list_min.get())), del_leavers=del_lv.get(), dc_user=dc_user.get().strip(), dc_pass=dc_pass.get(),
+                   list_url=list_url.get().strip(), wh_url=wh_url.get().strip(), lb_url=lb_url.get().strip(), rep_dir=rep_dir.get().strip(), list_min=max(1, int(list_min.get())), del_leavers=del_lv.get(), dc_user=dc_user.get().strip(), dc_pass=dc_pass.get(),
                    mail_on=mail_on.get(), mail_to=mail_to.get().strip(), mail_server=mail_server.get().strip(), mail_port=int(mail_port.get()), mail_user=mail_user.get().strip(),
                    mail_pass=mail_pass.get(), mail_time=mt)
     except ValueError:
@@ -2191,6 +2192,72 @@ def mt_poll():
 
 mt_run.config(command=run_mail_test); mt_poll()
 
+
+# ================================================================ Verification Reports tab: Work Hour + Leave Balance report links (taken from Slip Kiosk), then backup / punch logs / activity reports
+REP_DIR_DEFAULT = os.path.join(APP, 'Reports')
+v1o, v1 = make_card(br, 'Verification reports  (Decibel links)'); v1o.pack(fill='x', padx=12, pady=(10, 6))
+note(v1, 'Work Hour (WH) and Leave Balance (LB) reports. The tool logs in to Decibel with the User ID / Password of the Login tab, opens the link, and saves the downloaded report as '
+         '\"WH <date>\" / \"LB <date>\" in the folder below (same names the Slip Kiosk app reads). Any other Excel / CSV link or a file path also works.').pack(anchor='w', pady=(0, 8))
+vstat = {'WH': tk.StringVar(value=''), 'LB': tk.StringVar(value='')}
+vbusy = {'WH': False, 'LB': False}
+
+
+def rep_folder():
+    d = rep_dir.get().strip() or REP_DIR_DEFAULT
+    os.makedirs(d, exist_ok=True); return d
+
+
+def fetch_report_bytes(url):
+    url = url.strip()
+    if not url: raise ValueError('the report link is empty')
+    if re.match(r'https?://', url, re.I):
+        if 'originate.aspx' in url.lower() or 'report' in url.lower() or cfg.get('dc_user'): return decibel_download(url, cfg.get('dc_user', ''), cfg.get('dc_pass', ''), cfg.get('login_url', ''))
+        req = urllib.request.Request(url, headers={'User-Agent': 'EnrollSync', 'Cache-Control': 'no-cache'})
+        with urllib.request.urlopen(req, timeout=60) as r: return r.read()
+    with open(url.strip('\"'), 'rb') as f: return f.read()
+
+
+def download_vreport(kind):
+    if vbusy[kind]: return
+    if not save(): return
+    url = (cfg.get('wh_url') if kind == 'WH' else cfg.get('lb_url')) or ''
+    vbusy[kind] = True; vstat[kind].set('Downloading ...')
+
+    def work():
+        try:
+            raw = fetch_report_bytes(url)
+            ext = '.xlsx' if raw[:2] == b'PK' else ('.csv' if raw[:1] not in (b'<', b'\xd0') and b',' in raw[:400] and b'<' not in raw[:50] else '.xls')
+            path = os.path.join(rep_folder(), f'{kind} {datetime.now():%d %b %Y}{ext}')
+            with open(path + '.tmp', 'wb') as f: f.write(raw)
+            os.replace(path + '.tmp', path)
+            msg = f'Saved {datetime.now():%d %b %H:%M}: {os.path.basename(path)} ({len(raw) // 1024} KB)'; log(f'{kind} report saved: {path}')
+        except Exception as e:
+            msg = f'Failed: {e}'; log(f'{kind} report download failed: {e}')
+        vbusy[kind] = False; vstat[kind].set(msg)
+    threading.Thread(target=work, daemon=True).start()
+
+
+for _lbl, _k, _var in (('Work Hour report link', 'WH', wh_url), ('Leave Balance report link', 'LB', lb_url)):
+    _r = tk.Frame(v1, bg='white'); _r.pack(fill='x', pady=3)
+    lbl(_r, _lbl, fg=INK, font=FB, width=24, anchor='w').pack(side='left'); ttk.Entry(_r, textvariable=_var).pack(side='left', fill='x', expand=True)
+    ttk.Button(_r, text='Download ' + _k, style='Primary.TButton', command=lambda k=_k: download_vreport(k)).pack(side='left', padx=(8, 0))
+    tk.Label(v1, textvariable=vstat[_k], bg='white', fg=MUTED, font=('Segoe UI', 9)).pack(anchor='w', padx=(190, 0))
+_fr = tk.Frame(v1, bg='white'); _fr.pack(fill='x', pady=(8, 0))
+lbl(_fr, 'Reports folder', fg=INK, font=FB, width=24, anchor='w').pack(side='left'); ttk.Entry(_fr, textvariable=rep_dir).pack(side='left', fill='x', expand=True)
+
+
+def pick_rep_dir():
+    d = filedialog.askdirectory(initialdir=rep_dir.get() or REP_DIR_DEFAULT)
+    if d: rep_dir.set(d.replace('/', os.sep)); save()
+
+
+def open_rep_dir():
+    try: os.startfile(rep_folder())
+    except Exception: messagebox.showinfo('Reports folder', rep_folder())
+
+
+ttk.Button(_fr, text='Browse', command=pick_rep_dir).pack(side='left', padx=(8, 0)); ttk.Button(_fr, text='Open folder', command=open_rep_dir).pack(side='left', padx=(8, 0))
+note(v1, 'Empty folder = the EnrollSync settings folder \\Reports.').pack(anchor='w', pady=(4, 0))
 
 # ================================================================ Reports tab: backup + activity / deletion reports
 b1o, b1 = make_card(br, 'Backup  (fingerprints, face, RFID card of every enrollment)'); b1o.pack(fill='x', padx=12, pady=(10, 6))
