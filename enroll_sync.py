@@ -1317,8 +1317,8 @@ tk.Frame(root, bg=PRIMARY, height=4).pack(fill='x')
 
 nb = ttk.Notebook(root); nb.pack(fill='both', expand=True, padx=8, pady=(4, 4))
 tab_dash, tab_data, tab_mt, tab_conn, tab_rep, tab_mail = (tk.Frame(nb, bg=BG) for _ in range(6))
-# visible tabs: Dashboard + Data (employee list) + Verification Reports + Mail Test. Connectivity / Email frames are NOT added to the notebook (hidden); their code still runs in the background.
-for t, n in ((tab_dash, 'Dashboard'), (tab_data, 'Login'), (tab_rep, 'Verification Reports'), (tab_mt, 'Mail Test')): nb.add(t, text=n)
+# visible tabs: Dashboard + Verification Reports. Login opens as its own window (button on the Dashboard). Mail Test / Connectivity / Email frames are NOT added to the notebook (hidden).
+for t, n in ((tab_dash, 'Dashboard'), (tab_rep, 'Verification Reports')): nb.add(t, text=n)
 TAB = {'cur': nb.select() or nb.tabs()[0]}
 
 
@@ -1347,7 +1347,9 @@ ttk.Button(bt, text='Save + Start auto logs', style='Primary.TButton', command=l
 ttk.Button(bt, text='Collect logs now', command=lambda: sync_now()).pack(side='left', padx=8, pady=8)
 ttk.Button(bt, text='Stop', command=lambda: stop_sync()).pack(side='left', pady=8)
 bc, br, bm = scroll_tab(tab_conn), scroll_tab(tab_rep), scroll_tab(tab_mail)
-bd = tab_data                                                                     # Data (employee list) is now a normal tab
+data_win = tk.Toplevel(root); data_win.withdraw(); data_win.title('Login'); data_win.configure(bg=BG); data_win.resizable(False, False)       # opened with the Login button
+data_win.protocol('WM_DELETE_WINDOW', data_win.withdraw); data_win.bind('<Escape>', lambda _e: data_win.withdraw())
+bd = data_win
 
 # ---- settings variables
 S = lambda k: tk.StringVar(value=str(cfg[k])); B = lambda k: tk.BooleanVar(value=bool(cfg[k]))
@@ -1472,6 +1474,10 @@ tk.Checkbutton(lc, text='Show', variable=dc_show, bg='white', activebackground='
 
 def list_now():
     if save(): threading.Thread(target=lambda: refresh_list(cfg, True), daemon=True).start()
+
+
+def open_login():
+    data_win.deiconify(); _center(data_win, root); data_win.lift(); data_win.focus_force()
 
 
 def open_register_folder():
@@ -1669,7 +1675,7 @@ mt_run.config(command=run_mail_test); mt_poll()
 # ================================================================ Verification Reports tab: Employee list + Work Hour + Leave Balance reports with an automatic timer, then punch logs
 REP_DIR_DEFAULT = os.path.join(APP, 'Reports')
 v1o, v1 = make_card(br, 'Verification reports  (Decibel links)'); v1o.pack(fill='x', padx=12, pady=(10, 6))
-note(v1, 'Three reports: Employee list, Work Hour (WH) and Leave Balance (LB). The tool logs in to Decibel with the User ID / Password of the Login tab, opens each link and updates the data. '
+note(v1, 'Three reports: Employee list, Work Hour (WH) and Leave Balance (LB). The tool logs in to Decibel with the User ID / Password of the Login window (button on the Dashboard), opens each link and updates the data. '
          'WH and LB are downloaded the same way as in the Slip Kiosk and saved as "WH Report" / "LB Report" in the reports folder (the old file is replaced). Any other Excel / CSV link or a file path also works.').pack(anchor='w', pady=(0, 8))
 vstat = {'EMP': tk.StringVar(value=''), 'WH': tk.StringVar(value=''), 'LB': tk.StringVar(value='')}
 REP_LOCK = threading.Lock()                                                      # the three reports run one after another, never at the same time
@@ -2052,7 +2058,7 @@ def run_report(kind, manual=False, ses=None):
                 msg = 'Skipped: this login was refused. Correct it, then press the Download button.'
             else:
                 if re.match(r'https?://', url, re.I) and 'originateat' in url.lower():
-                    if not all(who): raise ValueError('enter the Decibel User ID and Password in the Login tab')
+                    if not all(who): raise ValueError('enter the Decibel User ID and Password in the Login window')
                     if ses is None: ses = DcSession(*who)
                     ses.timeout = 300
                     raw, ext, period = download_kiosk_report(kind, url, ses)
@@ -2075,7 +2081,9 @@ def run_all_reports(manual=False):
     with REP_LOCK:
         who = (cfg.get('dc_user', ''), cfg.get('dc_pass', ''))
         ses = DcSession(*who)                                    # WH + LB share one login
-        for k in ('WH', 'LB', 'EMP'):
+        for k in ('EMP', 'WH', 'LB'):                            # 1) Employee list  2) Work Hour  3) Leave Balance: one after another
+            RUN[k] = {'state': 'wait'}; vstat[k].set('Waiting for its turn ...')
+        for k in ('EMP', 'WH', 'LB'):
             vstat[k].set('Downloading ...'); run_report(k, manual, ses if k != 'EMP' else None)
             if LIST.get('refused') == who: manual = False        # a refused password is not sent again for the next report
     REP_NEXT[0] = time.time() + max(1, int(cfg.get('rep_min') or 60)) * 60
@@ -2149,9 +2157,12 @@ DELETE_WORDS = ('cancel', 'delete', 'revoke', 'withdraw', 'remove leave')       
 ROSTER_WORDS = ('roster', 'rooster', 'duty chart', 'shift schedule')                                          # ... in the subject or an attachment name = Roster Updating
 XL_EXT = ('.xlsx', '.xls', '.xlsm', '.csv')
 DASH = {'q': queue.Queue(), 'wake': threading.Event(), 'seen': set(), 'first': True, 'live': True, 'force': False, 'status': ('Starting ...', MUTED), 'new': set()}
-MODS = {'leave':  {'title': 'Leave Posting Module',   'color': '#1565c0'},
-        'roster': {'title': 'Roster Updating Module', 'color': '#e08a00'},
-        'delete': {'title': 'Leave Deletion Module',  'color': '#c62828'},
+CPL_RE = re.compile(r'(?<![a-z])(cpls?|c\.p\.l|cp[\s_-]*leaves?|compensatory|comp[\s_-]*off)(?![a-z])')       # ... = CPL Posting
+MODULES = ('leave', 'cpl', 'delete', 'roster')
+MODS = {'leave':  {'title': 'Simple Leaves\nPosting Module', 'color': '#1565c0'},
+        'cpl':    {'title': 'CPL Posting\nModule',           'color': '#6a1b9a'},
+        'delete': {'title': 'Leave Deletion\nModule',        'color': '#c62828'},
+        'roster': {'title': 'Roster Updating\nModule',       'color': '#e08a00'},
         'reply':  {'title': 'Email Replies',          'color': '#1a7f37'}}
 T_IN, T_ENTER, T_CLOSE, T_WORK, T_OUT, T_FLY = 1.1, 0.7, 0.5, 1.0, 0.6, 1.3             # seconds: mail flies from Unread Mails into the module box -> in -> lid closes -> module works -> lid opens, mail comes out -> flies to Email Replies
 A1 = T_IN; A2 = A1 + T_ENTER; A3 = A2 + T_CLOSE; A4 = A3 + T_WORK; A5 = A4 + T_OUT; A6 = A5 + T_FLY; A7 = A6 + T_ENTER; A8 = A7 + 0.6   # time marks of the whole run (Email Replies: enter A6..A7, lid closes A7..A8)
@@ -2181,6 +2192,7 @@ dh_r = tk.Frame(dh, bg=BG); dh_r.pack(side='right')
 dash_state = tk.Label(dh_r, text='\u25cf  Starting ...', font=('Segoe UI', 10, 'bold'), fg=MUTED, bg=BG); dash_state.pack(side='right', padx=(14, 0))
 ttk.Button(dh_r, text='Refresh now', style='Primary.TButton', command=lambda: dash_refresh()).pack(side='right')
 ttk.Checkbutton(dh_r, text='Live', variable=dash_on, style='Card.TCheckbutton', command=lambda: DASH.__setitem__('live', dash_on.get())).pack(side='right', padx=(0, 10))
+ttk.Button(dh_r, text='Login', style='Primary.TButton', command=lambda: open_login()).pack(side='right', padx=(0, 18))
 
 # ---- settings strip
 dc = tk.Frame(tab_dash, bg=BG); dc.pack(fill='x', padx=12, pady=(2, 4))
@@ -2207,14 +2219,16 @@ unread_tv.tag_configure('odd', background='#f8f9fb'); unread_tv.tag_configure('n
 unread_foot = tk.Label(dleft, text='', font=('Segoe UI', 8), fg=MUTED, bg='white', anchor='w'); unread_foot.pack(fill='x', padx=12, pady=(4, 8))
 
 CV = tk.Canvas(dbody, bg=BG, highlightthickness=0); CV.grid(row=0, column=1, sticky='nsew', padx=(14, 0))
-G = {'box': {}, 'counts': {'leave': 0, 'roster': 0, 'delete': 0, 'reply': 0}, 'status': {k: 'Idle' for k in MODS}, 'jobs': [], 'days': 7, 'test': 0, 'dyn': set(), 'err': False}
+G = {'box': {}, 'counts': {k: 0 for k in MODS}, 'status': {k: 'Idle' for k in MODS}, 'jobs': [], 'days': 7, 'test': 0, 'dyn': set(), 'err': False}
 
 
 def dash_layout(w, h):
-    bw = max(150, min(w * 0.28, 205)); bh = bw * 0.60; lid = bw * 0.30; top1 = lid + 20; top2 = top1 + bh + 96
+    """Top row: Simple Leaves, CPL.  Bottom row: Leave Deletion, Roster Updating.  Email Replies on the right, between the two rows."""
+    bw = max(150, min(w * 0.28, 205)); bh = bw * 0.60; lid = bw * 0.30; top1 = lid + 20; top2 = max(top1 + bh + 96, min(h - bh - 24, top1 + bh + 150))
     cl = lambda x: max(bw / 2 + 8, min(w - bw / 2 - 8, x))
-    G['box'] = {'leave': {'cx': cl(w * 0.25), 'top': top1}, 'roster': {'cx': cl(w * 0.72), 'top': top1}, 'delete': {'cx': cl(w * 0.46), 'top': top2},
-                'reply': {'cx': cl(w * 0.76), 'top': max(top2, h - bh - 24)}}
+    left, mid, right = cl(w * 0.18), cl(w * 0.50), cl(w * 0.82)
+    G['box'] = {'leave': {'cx': left, 'top': top1}, 'cpl': {'cx': mid, 'top': top1}, 'delete': {'cx': left, 'top': top2}, 'roster': {'cx': mid, 'top': top2},
+                'reply': {'cx': right, 'top': (top1 + top2) / 2}}
     for b in G['box'].values(): b.update({'w': bw, 'h': bh, 'lid': lid})
 
 
@@ -2238,10 +2252,10 @@ def _draw_box(k, theta, envs, glow, ring, tag):
     if glow > 0: CV.create_rectangle(x0 - 5 - 5 * glow, y0 - 5 - 5 * glow, x1 + 5 + 5 * glow, y1 + 5 + 5 * glow, outline=mix(col, '#ffffff', 1 - glow), width=3, tags=tag)                    # soft light ring
     CV.create_rectangle(x0, y0, x1, y1, fill=mix(col, '#ffffff', 0.90), outline=col, width=3, tags=tag)                                                                                       # front of the box
     CV.create_rectangle(x0 + 16, y0 + 9, x1 - 16, y0 + 15, fill=mix(col, '#000000', 0.30), outline='', tags=tag)                                                                              # mail slot
-    nf, tf = max(16, int(b['h'] * 0.22)), max(9, min(11, int(b['w'] * 0.055)))
-    CV.create_text(b['cx'], y0 + b['h'] * 0.42, text=str(G['counts'][k]), fill=col, font=('Segoe UI', nf, 'bold'), tags=tag)
-    CV.create_text(b['cx'], y0 + b['h'] * 0.68, text=MODS[k]['title'], fill=INK, font=('Segoe UI', tf, 'bold'), tags=tag)
-    CV.create_text(b['cx'], y0 + b['h'] * 0.86, text=G['status'][k] if G['status'][k] != 'Idle' or k == 'reply' else f"last {G['days']} days", fill=MUTED, font=('Segoe UI', 8), tags=tag)
+    nf, tf = max(16, int(b['h'] * 0.21)), max(8, min(10, int(b['w'] * 0.05)))
+    CV.create_text(b['cx'], y0 + b['h'] * 0.33, text=str(G['counts'][k]), fill=col, font=('Segoe UI', nf, 'bold'), tags=tag)
+    CV.create_text(b['cx'], y0 + b['h'] * 0.64, text=MODS[k]['title'], fill=INK, font=('Segoe UI', tf, 'bold'), justify='center', tags=tag)
+    CV.create_text(b['cx'], y0 + b['h'] * 0.88, text=G['status'][k] if G['status'][k] != 'Idle' or k == 'reply' else f"last {G['days']} days", fill=MUTED, font=('Segoe UI', 8), tags=tag)
 
 
 def dash_draw_static():
@@ -2269,7 +2283,7 @@ def dash_fire(key):
 
 
 def dash_test_fx():
-    G['test'] += 1; dash_fire(('leave', 'roster', 'delete')[G['test'] % 3])
+    G['test'] += 1; dash_fire(MODULES[(G['test'] - 1) % len(MODULES)])
 
 
 def _bez(p0, p1, p2, t): u = 1 - t; return u * u * p0[0] + 2 * u * t * p1[0] + t * t * p2[0], u * u * p0[1] + 2 * u * t * p1[1] + t * t * p2[1]
@@ -2361,12 +2375,14 @@ def dash_info(m):
     body = ' '.join((m.Body or '')[:600].split())
     low_s, low_n, low_b = subj.lower(), ' '.join(names).lower(), body[:300].lower()
     roster = any(w in low_s or w in low_n for w in ROSTER_WORDS)
-    delete = (not roster) and any(w in low_s for w in DELETE_WORDS) and any(w in low_s or w in low_b for w in LEAVE_WORDS)
-    leave = (not roster) and (not delete) and any(w in low_s or w in low_b for w in LEAVE_WORDS)
+    is_cpl = bool(CPL_RE.search(low_s) or CPL_RE.search(low_n) or CPL_RE.search(low_b))
+    delete = (not roster) and any(w in low_s for w in DELETE_WORDS) and (is_cpl or any(w in low_s or w in low_b for w in LEAVE_WORDS))
+    cpl = (not roster) and (not delete) and is_cpl
+    leave = (not roster) and (not delete) and (not cpl) and any(w in low_s or w in low_b for w in LEAVE_WORDS)
     ids = re.findall(r'\b\d{5,7}\b', subj + ' ' + body[:300])
     xl = [n for n in names if n.lower().endswith(XL_EXT)]
     return {'id': m.EntryID, 'time': ts, 'from': sender, 'subj': subj, 'att': str(len(names)) if names else '', 'unread': bool(m.UnRead),
-            'emp': ids[0] if ids else '-', 'file': (xl[0] if xl else (names[0] if names else '-')), 'leave': leave, 'roster': roster, 'delete': delete}
+            'emp': ids[0] if ids else '-', 'file': (xl[0] if xl else (names[0] if names else '-')), 'leave': leave, 'cpl': cpl, 'roster': roster, 'delete': delete}
 
 
 def dash_fetch(mailbox, days):
@@ -2392,7 +2408,7 @@ def dash_fetch(mailbox, days):
 
         pending = rows('[UnRead] = True', 300)
         recent = rows("[ReceivedTime] >= '" + (datetime.now() - timedelta(days=days)).strftime('%m/%d/%Y %I:%M %p') + "'", 400)
-        return {'err': '', 'time': datetime.now(), 'pending': pending, 'leave': [r for r in recent if r['leave']], 'roster': [r for r in recent if r['roster']], 'delete': [r for r in recent if r['delete']],
+        return {'err': '', 'time': datetime.now(), 'pending': pending, **{k: [r for r in recent if r[k]] for k in MODULES},
                 'folder': str(inbox.FolderPath), 'days': days}
     except Exception as e: return {'err': f'Outlook: {e}  (Outlook desktop must be installed and open on this PC)'}
     finally: pythoncom.CoUninitialize()
@@ -2423,16 +2439,16 @@ def dash_drain():
     if res is None: return
     if res.get('err'):
         DASH['status'] = ('\u25cf  ' + res['err'][:90], ERROR_RED); return
-    ids = {r['id'] for k in ('pending', 'leave', 'roster', 'delete') for r in res[k]}
+    ids = {r['id'] for k in ('pending',) + MODULES for r in res[k]}
     DASH['new'] = set() if DASH['first'] else ids - DASH['seen']
     DASH['first'] = False; DASH['seen'] |= ids
     if DASH['new']: log(f'Dashboard: {len(DASH["new"])} new mail(s)')
     dash_fill_unread(res['pending'])
     unread_foot.config(text=f'{len(res["pending"])} unread  |  newest first  |  updated {res["time"]:%H:%M:%S}')
     G['days'] = res['days']
-    for k in ('leave', 'roster', 'delete'): G['counts'][k] = len(res[k])
+    for k in MODULES: G['counts'][k] = len(res[k])
     dash_draw_static()
-    for k in ('leave', 'roster', 'delete'):                                         # new mail of a module -> the mail goes into the Email Replies box
+    for k in MODULES:                                                               # new mail of a module -> the mail goes into the Email Replies box
         if any(r['id'] in DASH['new'] for r in res[k]): dash_fire(k)
     dash_sub.set(f'{res["folder"]}   |   modules are detected from the mail subject / attachment names')
     DASH['status'] = ('\u25cf  LIVE  ' + f'{res["time"]:%H:%M:%S}', GREEN)
@@ -2533,8 +2549,8 @@ ttk.Button(eb, text='Send test e-mail', command=lambda: save() and threading.Thr
 ttk.Button(eb, text='Send daily report now', command=lambda: save() and threading.Thread(target=send_daily, daemon=True).start()).pack(side='left')
 mstat = tk.StringVar(); tk.Label(bm, textvariable=mstat, bg=BG, fg=INK, font=FN).pack(anchor='w', padx=14)
 
-# ---- Status Board (bottom of every tab): when Employee list / WH / LB were last updated + tick / cross + the reason
-BOARD_ROWS = (('WH', 'Work Hour Report'), ('LB', 'Leave Balance Report'), ('EMP', 'Employee List'))
+# ---- Status Board (bottom of the Verification Reports tab): when Employee list / WH / LB were last updated + tick / cross + the reason
+BOARD_ROWS = (('EMP', 'Employee List'), ('WH', 'Work Hour Report'), ('LB', 'Leave Balance Report'))
 
 
 def report_file(kind):
@@ -2553,6 +2569,7 @@ def status_row(kind):
         p = report_file(kind); mt = os.path.getmtime(p) if p else None
     except OSError: mt = None
     when = f'{datetime.fromtimestamp(mt):%d %b %Y %H:%M}' if mt else '-'
+    if run.get('state') == 'wait': return when, '\u23f3', MUTED, 'Waiting for its turn ...'
     if run.get('state') == 'run': return when, '⏳', MUTED, 'Downloading ...'
     if run.get('state') == 'fail': return when, '❌', ERROR_RED, run['note'] + ('  (the older file stays in use)' if mt else '')
     if not mt: return when, '❌', ERROR_RED, 'Not downloaded yet'
@@ -2561,7 +2578,7 @@ def status_row(kind):
     return when, '✔', GREEN, 'Updated'
 
 
-bd_o, bd_b = make_card(root, None, px=12, py=6)
+bd_o, bd_b = make_card(tab_rep, None, px=12, py=6)
 tk.Label(bd_b, text='Status Board', font=FB, fg=INK, bg='white').grid(row=0, column=0, sticky='w', padx=(0, 18))
 for _c, _t in enumerate(('Last updated', 'Status', 'Details'), 1): tk.Label(bd_b, text=_t, font=('Segoe UI', 9), fg=MUTED, bg='white').grid(row=0, column=_c, sticky='w', padx=(0, 18))
 bd_b.columnconfigure(3, weight=1)
@@ -2584,8 +2601,8 @@ def board_update():
 # ---- live log (under every tab)
 lo_o, lo_b = make_card(root, None, px=8, py=6)
 box = tk.Text(lo_b, height=2, font=('Consolas', 9), bg='#111111', fg='#f2f2f2', relief='flat', wrap='word', bd=0, padx=8, pady=6); box.pack(fill='both', expand=True)
-bd_o.pack(side='bottom', fill='x', padx=12, pady=(0, 8), before=nb)                    # packed first = at the very bottom
-lo_o.pack(side='bottom', fill='x', padx=12, pady=(0, 6), before=nb)
+bd_o.pack(side='bottom', fill='x', padx=12, pady=(4, 6), before=tab_rep.pack_slaves()[0])          # stays at the bottom of the tab, the rest scrolls above it
+lo_o.pack(side='bottom', fill='x', padx=12, pady=(0, 10), before=nb)
 
 
 def info_vals(ip):
