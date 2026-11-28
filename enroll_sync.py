@@ -1,13 +1,10 @@
 """Enroll Sync - Servis Tyres. UFace 800 / UFace 900 (ZKTeco), talks to the machines through the ZKTeco SDK (zkemkeeper).
- * Enrollments done on the Enroller machine (user, fingerprints, FACE, RFID card) are copied to every machine that is switched on,
-   and are then removed from the Enroller (only after every machine has them and the backup is saved).
- * Backup: every enrollment found on any machine is kept in a backup database and updated; Reports tab lists the daily activity / deletions.
- * Employee list (Data button on the Connectivity tab, Decibel): employees whose service end date is before today are deleted from every machine.
- * Daily activity report + backup are e-mailed automatically (Email tab).
- * Restore: Reports tab > Restore from backup puts the saved enrollments back on the Enroller / machines.
+ * Verification Reports tab: Employee list, Work Hour (WH) and Leave Balance (LB) reports are downloaded from Decibel and updated automatically by a timer.
+ * Attendance punch logs of the machines are collected (read only) and can be downloaded as Excel.
+ * Daily punch logs + report files are e-mailed automatically (Email tab).
  * Protected: the exe needs the password to open, and every entry / edit / Stop / Restore / Exit needs it too. The reset key (built into the exe, see PW_HASH) is needed to change the password and works on any PC / network.
 Needs the ZKTeco SDK registered on this PC (zkemkeeper.dll) and a 32-bit build of this exe."""
-import csv, hashlib, hmac, http.cookiejar, io, json, os, queue, re, shutil, smtplib, socket, sqlite3, ssl, tempfile, threading, time, urllib.parse, urllib.request, zipfile
+import csv, hashlib, hmac, http.cookiejar, io, json, os, queue, re, shutil, smtplib, socket, sqlite3, ssl, tempfile, threading, time, urllib.parse, urllib.request
 from datetime import date, datetime, timedelta, time as dtime
 from email.message import EmailMessage
 import html as htmllib
@@ -74,9 +71,9 @@ def _default_machines():
     return [{'name': n, 'ip': '', 'on': True} for n in names]
 
 
-cfg = {'enroller': '', 'port': 4370, 'comm_key': 0, 'interval': 60, 'bulk': False, 'purge': True, 'machines': None,
-       'list_url': 'https://mydecibel.com/EDM/Originate.aspx?AR=none&ReportIndex=278', 'login_url': 'https://bpo.mydecibel.com/login.aspx', 'list_min': 60, 'del_leavers': True, 'dc_user': 'ST.404473', 'dc_pass': 'Ahmed!@4190',
-       'backup_dir': '', 'scan_hours': 24, 'last_full': 0, 'wh_url': '', 'lb_url': '', 'rep_dir': '',
+cfg = {'port': 4370, 'comm_key': 0, 'interval': 60, 'machines': None,
+       'list_url': 'https://mydecibel.com/EDM/Originate.aspx?AR=none&ReportIndex=278', 'login_url': 'https://bpo.mydecibel.com/login.aspx', 'list_min': 60, 'del_leavers': False, 'dc_user': 'ST.404473', 'dc_pass': 'Ahmed!@4190',
+       'backup_dir': '', 'wh_url': '', 'lb_url': '', 'rep_dir': '', 'rep_auto': True, 'rep_min': 60,
        'mail_on': True, 'mail_to': '', 'mail_server': 'smtp.gmail.com', 'mail_port': 587, 'mail_user': '', 'mail_pass': '', 'mail_time': '20:00', 'mail_last': ''}
 cfg.update(load_json(CFG_FILE, {}))
 if 'reportindex=1839' in str(cfg.get('list_url', '')).lower(): cfg['list_url'] = 'https://mydecibel.com/EDM/Originate.aspx?AR=none&ReportIndex=278'      # old Attendance Register link -> new employee report (ReportIndex=278)
@@ -99,7 +96,7 @@ def norm(s):
     return s.lstrip('0') or ('0' if s else '')
 
 
-# ---------------------------------------------------------------- backup + report database (SQLite, one file in the backup folder)
+# ---------------------------------------------------------------- punch log database (SQLite, one file)
 def db_path():
     d = cfg.get('backup_dir') or os.path.join(APP, 'Backup')
     os.makedirs(d, exist_ok=True)
@@ -116,8 +113,6 @@ def db():
 
 
 EV_BUF, EV_LOCK = [], threading.Lock()
-KIND_LABEL = {'TRANSFER': 'Enrollment transferred', 'BACKUP': 'Backup saved / updated', 'DELETE': 'Deleted', 'RESTORE': 'Restored from backup'}
-KIND_FILTER = {'All': None, 'Transfers': ['TRANSFER'], 'Deletions': ['DELETE'], 'Backups': ['BACKUP'], 'Restores': ['RESTORE']}
 
 
 def ev(kind, uid='', name='', machine='', detail=''):
@@ -135,63 +130,14 @@ def flush_events():
         with EV_LOCK: EV_BUF[:0] = rows
 
 
-def save_backup(u, t, source):
-    """Keep / update one employee in the backup. t = {'fp': [(finger no, data)], 'face': (data, length) or None}. Never loses stored data: new + old are merged.
-    -> 'new' | 'updated' | 'same'"""
-    c = db()
-    try:
-        row = c.execute('SELECT name, priv, pw, card, fp, face, status FROM users WHERE id=?', (u['id'],)).fetchone()
-        fp = {int(f): d for f, d in (json.loads(row[4]) if row and row[4] else [])}
-        fp.update({int(f): d for f, d in t['fp']})
-        face = t['face'] or (json.loads(row[5]) if row and row[5] else None)
-        card = u.get('card') or (row[3] if row else '') or ''
-        new = (u['name'], int(u.get('priv') or 0), u.get('pw') or '', str(card), json.dumps(sorted(fp.items())), json.dumps(face) if face else '')
-        now = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-        if row and tuple(row[:6]) == new and row[6] == 'active': return 'same'
-        if row:
-            c.execute('UPDATE users SET name=?, priv=?, pw=?, card=?, fp=?, face=?, updated=?, source=?, status="active", deleted_on=NULL, reason=NULL WHERE id=?', new + (now, source, u['id']))
-        else:
-            c.execute('INSERT INTO users VALUES (?,?,?,?,?,?,?,?,?,?,"active",NULL,NULL)', (u['id'],) + new + (now, now, source))
-        c.commit()
-        bits = [f'{len(fp)} fingerprint(s)' if fp else '', 'face' if face else '', 'RFID card ' + str(card) if card else '']
-        ev('BACKUP', u['id'], u['name'], source, ('new: ' if not row else 'updated: ') + (', '.join(b for b in bits if b) or 'user data only'))
-        return 'updated' if row else 'new'
-    finally:
-        c.close()
 
 
-def mark_deleted(uid, reason):
-    try:
-        c = db(); c.execute('UPDATE users SET status="deleted", deleted_on=?, reason=? WHERE id=? AND status="active"', (date.today().isoformat(), reason, uid)); c.commit(); c.close()
-    except Exception as e:
-        log(f'backup database error: {e}')
 
 
-def backup_ids():
-    c = db()
-    try: return {r[0] for r in c.execute('SELECT id FROM users')}
-    finally: c.close()
 
 
-def backup_stats():
-    c = db()
-    try:
-        n, f, fc, cd, last = c.execute("SELECT COUNT(*), SUM(fp != '[]' AND fp != ''), SUM(face != ''), SUM(card != '' AND card != '0'), MAX(updated) FROM users").fetchone()
-        return n or 0, f or 0, fc or 0, cd or 0, last or '-'
-    finally:
-        c.close()
 
 
-def query_events(d1, d2, kinds=None, uid=''):
-    c = db()
-    try:
-        sql, args = 'SELECT ts, kind, uid, name, machine, detail FROM events WHERE day >= ? AND day <= ?', [d1.isoformat(), d2.isoformat()]
-        if kinds: sql += ' AND kind IN (%s)' % ','.join('?' * len(kinds)); args += kinds
-        rows = c.execute(sql + ' ORDER BY ts', args).fetchall()
-    finally:
-        c.close()
-    terms = [t for t in re.split(r'[;,\s]+', uid.strip()) if t]
-    return [r for r in rows if any(norm(t) == norm(r[2]) for t in terms)] if terms else rows
 
 
 VERIFY_NAME = {0: 'PW', 1: 'FP', 2: 'RF', 3: 'PW', 4: 'RF', 15: 'FACE'}     # verify mode of a punch as the machine reports it: RF = RFID card
@@ -239,69 +185,17 @@ def export_punches(path, rows):
     wb.save(path); return len(rows)
 
 
-def export_report(path, d1, d2, kinds=None, uid=''):
-    import openpyxl
-    wb = openpyxl.Workbook(); ws = wb.active; ws.title = 'Activity'
-    ws.append(['Date', 'Time', 'Type', 'Employee ID', 'Name', 'Machine', 'Details'])
-    rows = query_events(d1, d2, kinds, uid)
-    for ts, kind, uid, name, mach, det in rows: ws.append([ts[:10], ts[11:], KIND_LABEL.get(kind, kind), uid, name, mach, det])
-    sm = wb.create_sheet('Summary'); sm.append(['Date', 'Type', 'Count'])
-    cnt = {}
-    for r in rows: cnt[(r[0][:10], r[1])] = cnt.get((r[0][:10], r[1]), 0) + 1
-    for (day, kind), n in sorted(cnt.items()): sm.append([day, KIND_LABEL.get(kind, kind), n])
-    for w in (ws, sm):
-        for col, wd in zip('ABCDEFG', (12, 10, 26, 14, 28, 18, 60)): w.column_dimensions[col].width = wd
-    wb.save(path); return len(rows)
 
 
-BK_FILTERS = ['All employees', 'With RFID card', 'With face', 'With fingerprint', 'Only RFID card', 'Only face', 'Only fingerprint', 'No data (user only)', 'Deleted employees']
 
 
-def query_backup(search='', flt='All employees'):
-    """Backup list -> [(ID, name, RFID card, fingerprints, face, status, last updated)]. `search`: IDs (exact, several separated by comma / space), part of a name or of a card number."""
-    terms = [t.lower() for t in re.split(r'[;,\s]+', search.strip()) if t]
-    c = db()
-    try: rows = c.execute('SELECT id, name, card, fp, face, status, updated FROM users ORDER BY CAST(id AS INTEGER), id').fetchall()
-    finally: c.close()
-    out = []
-    for i, n, card, fp, face, st, upd in rows:
-        card = '' if card in (None, '', '0') else str(card); nfp = len(json.loads(fp)) if fp else 0; hf = bool(face)
-        if terms and not any(norm(t) == norm(i) or t in (n or '').lower() or t in card.lower() for t in terms): continue
-        ok = {'With RFID card': bool(card), 'With face': hf, 'With fingerprint': nfp > 0, 'Only RFID card': bool(card) and not hf and not nfp,
-              'Only face': hf and not card and not nfp, 'Only fingerprint': nfp > 0 and not card and not hf, 'No data (user only)': not card and not hf and not nfp,
-              'Deleted employees': st == 'deleted'}.get(flt, True)
-        if ok: out.append((i, n or '', card, nfp, 'Yes' if hf else 'No', st or '', upd or ''))
-    return out
 
 
-def export_backup_xlsx(path, search='', flt='All employees'):
-    import openpyxl
-    keep = {r[0] for r in query_backup(search, flt)} if (search.strip() or flt != 'All employees') else None
-    wb = openpyxl.Workbook(); ws = wb.active; ws.title = 'Backup'
-    ws.append(['Employee ID', 'Name', 'RFID card', 'Fingerprints', 'Face', 'First backed up', 'Last updated', 'Status', 'Deleted on', 'Reason'])
-    c = db()
-    try:
-        for r in c.execute('SELECT id, name, card, fp, face, first_seen, updated, status, deleted_on, reason FROM users ORDER BY CAST(id AS INTEGER), id'):
-            if keep is not None and r[0] not in keep: continue
-            ws.append([r[0], r[1], r[2] if r[2] not in ('', '0') else '', len(json.loads(r[3])) if r[3] else 0, 'Yes' if r[4] else 'No', r[5], r[6], r[7], r[8] or '', r[9] or ''])
-    finally:
-        c.close()
-    wb.save(path)
 
 
-def make_backup_zip(path):
-    """Zip with the full backup database (all templates) + a readable Excel list."""
-    tmp = tempfile.mkdtemp()
-    dbf, xl = os.path.join(tmp, 'enroll_backup.db'), os.path.join(tmp, 'backup_users.xlsx')
-    src = db(); dst = sqlite3.connect(dbf)
-    try: src.backup(dst)
-    finally: dst.close(); src.close()
-    export_backup_xlsx(xl)
-    with zipfile.ZipFile(path, 'w', zipfile.ZIP_DEFLATED) as z: z.write(dbf, 'enroll_backup.db'); z.write(xl, 'backup_users.xlsx')
-    return os.path.getsize(path)
 
 
-# ---------------------------------------------------------------- e-mail (daily activity report + backup)
+# ---------------------------------------------------------------- e-mail (daily punch logs + report files)
 def _smtp_login():
     """Connect to the sender account (Gmail / Outlook ...) and log in with the saved sender e-mail + password -> server object."""
     if not (cfg['mail_server'] and cfg['mail_user'] and cfg['mail_pass']): raise ValueError('enter the sender e-mail settings (server, e-mail, password)')
@@ -342,30 +236,6 @@ def send_mail(subject, body, attachments, to=None):
         except Exception: pass
 
 
-def daily_mail():
-    """Send today's activity report + the backup. Raises on any problem."""
-    flush_events(); day = date.today(); tmp = tempfile.mkdtemp()
-    rep = os.path.join(tmp, f'Activity_Report_{day:%Y-%m-%d}.xlsx'); n = export_report(rep, day, day)
-    zp = os.path.join(tmp, f'Backup_{day:%Y-%m-%d}.zip'); size = make_backup_zip(zp)
-    rows = query_events(day, day); cnt = lambda k: sum(1 for r in rows if r[1] == k)
-    nb, fpn, fcn, cdn, last = backup_stats()
-    body = (f'Enroll Sync - daily report {day:%d %b %Y}\n\nEnrollments transferred: {cnt("TRANSFER")}\nDeletions: {cnt("DELETE")}\nBackup entries saved / updated: {cnt("BACKUP")}\n\n'
-            f'Backup now holds {nb} employees ({fpn} with fingerprints, {fcn} with face, {cdn} with RFID card).\n')
-    atts = [(os.path.basename(rep), open(rep, 'rb').read())]
-    if size <= 20 * 1024 * 1024: atts.append((os.path.basename(zp), open(zp, 'rb').read()))
-    else: body += f'\nThe backup file is {size // 1048576} MB - too big to attach. It is in the backup folder: {os.path.dirname(db_path())}\n'
-    pr = query_punches(after_id=int(cfg.get('mail_log_id') or 0))                  # every punch that was not e-mailed yet
-    if pr:
-        pp = os.path.join(tmp, f'Punch_Logs_{day:%Y-%m-%d}.xlsx'); export_punches(pp, pr)
-        body += f'\nPunch logs in the attached Excel file: {len(pr)} punches ({pr[0][1]} to {pr[-1][1]}).\n'
-        if os.path.getsize(pp) <= 20 * 1024 * 1024: atts.append((os.path.basename(pp), open(pp, 'rb').read()))
-        else:
-            keep = os.path.join(os.path.dirname(db_path()), os.path.basename(pp)); shutil.copy(pp, keep)
-            body += f'The punch log file is too big to attach. It is in the backup folder: {keep}\n'
-    else: body += '\nNo new punch logs since the last e-mail.\n'
-    send_mail(f'Enroll Sync daily report {day:%d %b %Y}', body, atts)
-    if pr: cfg['mail_log_id'] = max(r[0] for r in pr); save_json(CFG_FILE, cfg)      # only after the e-mail really went out
-    return n
 
 
 def parse_day(s):
@@ -1116,11 +986,8 @@ def load_cached_list():
         pass
 
 
-FACE_INDEX = 50                                   # ZKTeco SDK: face template slot used by the UFace / iFace models
 
 
-CARD_DIAG = set()
-CARD_SEEN, CARD_LOGGED = {}, {}                       # (machine ip, user id) -> time the card was last looked for the second way;  ip -> number of cards seen (logged when it changes)
 
 
 class Dev:
@@ -1138,53 +1005,13 @@ class Dev:
     def enable(self): self.z.EnableDevice(1, True)
     def refresh(self): self.z.RefreshData(1)
 
-    def _card_now(self):
-        """RFID card number of the user just read (SDK GetStrCardNumber) - '' when the user has none."""
-        try: c = self.z.GetStrCardNumber()
-        except Exception as e:
-            self.card_err = self.card_err or repr(e); return ''
-        if isinstance(c, tuple): c = c[-1] if c else ''           # these machines answer (False, '4547684'): the flag is not reliable, the number is
-        c = str(c if c is not None else '').strip()
-        return '' if c in ('', '0') else c
 
-    def users(self):
-        self.z.ReadAllUserID(1); out, self.card_err = [], ''
-        while True:
-            r = self.z.SSR_GetAllUserInfo(1)                    # (ok, id, name, password, privilege, enabled)
-            if not r[0]: break
-            out.append({'id': str(r[1]), 'name': r[2], 'pw': r[3], 'priv': r[4], 'en': r[5], 'card': self._card_now()})
-        now = time.time()                                       # second way to read the card: read the single user again, then ask for the card
-        todo = [u for u in out if not u['card'] and now - CARD_SEEN.get((self.ip, u['id']), 0) > 21600]
-        hit = False
-        for k, u in enumerate(todo):
-            if k >= 10 and not hit: break                       # the second way gives nothing on this machine: stop trying (it is tried again in 6 hours)
-            try:
-                if self.z.SSR_GetUserInfo(1, u['id'])[0]: u['card'] = self._card_now()
-            except Exception as e: self.card_err = self.card_err or repr(e)
-            hit = hit or bool(u['card'])
-        for u in todo: CARD_SEEN[(self.ip, u['id'])] = now
-        n = sum(1 for u in out if u['card'])
-        if CARD_LOGGED.get(self.ip) != n:
-            CARD_LOGGED[self.ip] = n
-            log(f'{self.ip}: RFID cards read from the machine: {n} of {len(out)} users' + (f'  (card read error: {self.card_err})' if self.card_err and not n else ''))
-        if out and not n and self.ip not in CARD_DIAG:
-            CARD_DIAG.add(self.ip); log(f'{self.ip}: RFID diagnostic - ' + self.card_diag(out[:3]))
-        return out
 
-    def card_diag(self, users):
-        """What the machine answers to the card question for the first users (no passwords) - for finding out why no card is read."""
-        bits = []
-        for u in users:
-            try:
-                ok = self.z.SSR_GetUserInfo(1, u['id'])[0]; c = self.z.GetStrCardNumber()
-                bits.append(f'ID {u["id"]}: user read={ok}, card answer={c!r}')
-            except Exception as e: bits.append(f'ID {u["id"]}: {e!r}')
-        return ' | '.join(bits)
 
     def counts(self):
-        """The numbers the machine shows itself: registered users, fingerprint templates, face templates, attendance records."""
+        """The numbers the machine shows itself: registered users and attendance records."""
         out, self.count_err = {}, ''
-        for k, code in (('users', 2), ('fp', 3), ('face', 21), ('logs', 6)):
+        for k, code in (('users', 2), ('logs', 6)):
             v = None
             for args in ((1, code), (1, code, 0)):                 # some SDK versions want the (out) value as an argument too
                 try:
@@ -1214,25 +1041,7 @@ class Dev:
             r = getattr(self.z, fn[0])(*fn[1])
         return out
 
-    def templates(self, uid):
-        """-> {'fp': [(finger index, data)], 'face': (data, length) or None}"""
-        fp = []
-        for fid in range(10):
-            r = self.z.SSR_GetUserTmpStr(1, uid, fid)           # (ok, data, length)
-            if r[0] and r[1]: fp.append((fid, r[1]))
-        r = self.z.GetUserFaceStr(1, uid, FACE_INDEX, '', 0)    # (ok, data, length)
-        return {'fp': fp, 'face': (r[1], r[2]) if r[0] and r[1] else None}
 
-    def set_user(self, u):
-        if u.get('card'):
-            try: self.z.SetStrCardNumber(str(u['card']))
-            except Exception: pass
-        if not self.z.SSR_SetUserInfo(1, u['id'], u['name'], u['pw'], u['priv'], u['en']): raise RuntimeError('machine refused the user')
-    def set_fp(self, uid, fid, data):
-        if not self.z.SSR_SetUserTmpStr(1, uid, fid, data): raise RuntimeError('machine refused the fingerprint')
-    def set_face(self, uid, face):
-        if not self.z.SetUserFaceStr(1, uid, FACE_INDEX, face[0], face[1]): raise RuntimeError('machine refused the face')
-    def delete(self, uid): self.z.SSR_DeleteEnrollData(1, uid, 12)      # 12 = the user with all fingerprints / face
 
     def close(self):
         try: self.z.Disconnect()
@@ -1261,186 +1070,18 @@ def set_last(ip, text): MSTAT.setdefault(ip, {'online': None, 'last': ''})['last
 
 
 # ---------------------------------------------------------------- sync engine
-def backup_scan(d, name, users, full):
-    """Back up what is on this machine: users the backup does not know yet (or everybody when `full`). Runs while the machine is enabled again."""
-    known, new = backup_ids(), 0
-    for u in users:
-        if STOP.is_set(): break
-        if not full and u['id'] in known: continue
-        try:
-            if save_backup(u, d.templates(u['id']), name) == 'new': new += 1
-        except Exception as e:
-            log(f'{name}: backup of ID {u["id"]} failed ({e})')
-    return new
 
 
-def sync_target(name, ip, cfg, users, tmpl, removed=frozenset(), leavers=frozenset(), allow_bulk=False, push_all=False, full_scan=False, manual=frozenset()):
-    """Copy the Enroller users to this machine (new ones; everybody when push_all), delete `removed` and the leavers, then back the machine up.
-    Returns a dict: added, fingers, faces, deleted, left, ok (IDs that are now on the machine with all their templates), scanned."""
-    d = Dev(ip, cfg['port'], cfg['comm_key'])
-    r = {'added': 0, 'fingers': 0, 'faces': 0, 'deleted': 0, 'left': 0, 'ok': set(), 'scanned': 0}
-    try:
-        try:
-            d.disable()
-            dst = d.users(); have = {u['id'] for u in dst}; names = {u['id']: u['name'] for u in dst}; bad = set()
-            for u in users:
-                if STOP.is_set(): break
-                new = u['id'] not in have
-                if not (new or push_all): continue
-                try: d.set_user(u)
-                except Exception as e: bad.add(u['id']); log(f'{name} {ip}: ID {u["id"]} failed ({e})'); continue
-                t = tmpl(u['id'])
-                for fid, data in t['fp']:
-                    try: d.set_fp(u['id'], fid, data); r['fingers'] += 1
-                    except Exception as e: bad.add(u['id']); log(f'{name} {ip}: fingerprint {fid} of ID {u["id"]} failed ({e})')
-                if t['face']:
-                    try: d.set_face(u['id'], t['face']); r['faces'] += 1
-                    except Exception as e: bad.add(u['id']); log(f'{name} {ip}: face of ID {u["id"]} failed ({e})')
-                if new and u['id'] not in bad:
-                    r['added'] += 1
-                    ev('TRANSFER', u['id'], u['name'], name, 'copied: ' + ', '.join(b for b in (f'{len(t["fp"])} fingerprint(s)' if t['fp'] else '', 'face' if t['face'] else '', 'RFID card ' + str(u['card']) if u.get('card') else '') if b))
-            gone = set()
-            for uid in removed:                                           # deleted on the Enroller (mirror mode) -> delete here
-                if uid in have:
-                    d.delete(uid); gone.add(uid); r['deleted'] += 1; ev('DELETE', uid, names.get(uid), name, 'deleted on the Enroller (mirror)')
-            for u in [x for x in dst if norm(x['id']) in manual and x['id'] not in gone]:           # deleted with the delete box while this machine was not reachable
-                if u['id'] not in backup_ids():
-                    try: save_backup(u, d.templates(u['id']), name)
-                    except Exception as e: log(f'{name}: backup of ID {u["id"]} failed ({e})')
-                d.delete(u['id']); gone.add(u['id']); r['deleted'] += 1; ev('DELETE', u['id'], u['name'], name, 'deleted by the delete box (the machine was offline)'); mark_deleted(u['id'], 'deleted by hand')
-            lv = [u for u in dst if norm(u['id']) in leavers and u['id'] not in gone]
-            if lv and len(lv) > BULK_LIMIT and not allow_bulk:
-                log(f'{name} {ip}: {len(lv)} leavers NOT deleted (more than {BULK_LIMIT} at once). Tick "Allow bulk delete" if this is correct.')
-            else:
-                for u in lv:
-                    if u['id'] not in backup_ids():                       # a leaver is always backed up before it is deleted
-                        try: save_backup(u, d.templates(u['id']), name)
-                        except Exception as e: log(f'{name}: backup of leaver {u["id"]} failed ({e})')
-                    end = LIST['emp'].get(norm(u['id']))
-                    d.delete(u['id']); r['left'] += 1; ev('DELETE', u['id'], u['name'], name, f'leaver - service end {end:%d %b %Y}' if end else 'leaver')
-                    mark_deleted(u['id'], f'service end {end:%d %b %Y}' if end else 'leaver')
-            after = {x['id'] for x in d.users()}
-            r['ok'] = {u['id'] for u in users if u['id'] in after and u['id'] not in bad}
-            d.refresh()
-        finally:
-            try: d.enable()
-            except Exception: pass
-        try: r['scanned'] = backup_scan(d, name, dst, full_scan)           # backup of what is already on the machine
-        except Exception as e: log(f'{name}: backup scan failed ({e})')
-        recs = []
-        try:                                                                         # every punch of the machine goes into the database
-            if not next((m.get('logs', True) for m in cfg['machines'] if m['ip'] == ip), True): raise StopIteration
-            recs = d.logs(); new = save_punches([(ts, ts[:10], uid, names.get(uid) or uid, name, ip, VERIFY_NAME.get(vm, f'Mode {vm}'), io) for uid, ts, vm, io in recs]) if recs else 0
-            if new: log(f'{name} {ip}: +{new} punch logs')
-        except StopIteration: pass                                                  # Punch logs not ticked for this machine
-        except Exception as e: log(f'{name}: punch logs failed ({e})')
-        try:
-            c = d.counts()
-            if c.get('users') is None: c['users'] = len(dst)                          # the machine did not answer: what we read from it ourselves
-            if c.get('logs') is None and recs: c['logs'] = len(recs)
-            MINFO[ip] = dict(c, time=time.time())
-            if c.get('fp') is None and ip not in COUNT_LOGGED: COUNT_LOGGED.add(ip); log(f'{ip}: the machine does not give the fingerprint / face counts ({d.count_err})')
-        except Exception: pass
-        return r
-    finally:
-        d.close()
 
 
-def run_cycle(cfg, targets, allow_bulk, force=False, leavers=frozenset(), full_scan=False):
-    """One round. Returns True when a full backup scan was done."""
-    purge, did_full = bool(cfg.get('purge', True)), False
-    try:
-        src = Dev(cfg['enroller'], cfg['port'], cfg['comm_key'])
-    except Exception as e:
-        log(f'Enroller {cfg["enroller"]}: cannot connect ({e}). Nothing changed.'); return False
-    try:
-        users = src.users()
-        try: MINFO[cfg['enroller']] = dict(src.counts(), time=time.time())
-        except Exception: pass
-        pend = pending_load(); pend_all = {norm(x) for v in pend.values() for x in v}
-        epend = {norm(x) for x in pend.get(cfg['enroller'], [])}
-        if epend and any(norm(u['id']) in epend for u in users):                  # deleted with the delete box while the Enroller was not reachable
-            try:
-                src.disable()
-                for u in [x for x in users if norm(x['id']) in epend]:
-                    if u['id'] not in backup_ids(): save_backup(u, src.templates(u['id']), f'Enroller {cfg["enroller"]}')
-                    src.delete(u['id']); ev('DELETE', u['id'], u['name'], 'Enroller', 'deleted by the delete box (the Enroller was offline)'); mark_deleted(u['id'], 'deleted by hand')
-                src.refresh(); src.enable()
-                users = [u for u in users if norm(u['id']) not in epend]
-            except Exception as e: log(f'Enroller: pending deletion FAILED ({e})')
-        if epend: pending_clear(cfg['enroller'], pend.get(cfg['enroller'], []))
-        if not users and not purge:
-            log('Enroller returned 0 users - stopped, nothing changed (protection against wiping the other machines).'); return False
-        ids = {u['id'] for u in users}
-        copy = [u for u in users if norm(u['id']) not in leavers and norm(u['id']) not in pend_all]         # leavers and employees deleted by hand are never copied to the other machines
-        cache = {}
-        def tmpl(uid):                                                    # templates are read from the Enroller once per cycle
-            if uid not in cache: cache[uid] = src.templates(uid)
-            return cache[uid]
-        snap = load_json(SNAP_FILE, {})
-        if users or leavers: log(f'Enroller: {len(users)} users waiting' + (' (full re-copy)' if force else '') + (f', {len(leavers)} leavers in the employee list' if leavers else ''))
-        results, failed = {}, []
-        for name, ip in targets:
-            if STOP.is_set(): break
-            removed, keep = set(), None
-            if not purge:                                                 # mirror mode: a user deleted on the Enroller is deleted on the machines too
-                prev = set(snap.get(ip, []))
-                removed = (prev - ids) if prev else set()                 # first sync of a machine never deletes
-                if len(removed) > BULK_LIMIT and not allow_bulk:
-                    log(f'{name} {ip}: {len(removed)} deletions skipped (more than {BULK_LIMIT}). Tick "Allow bulk delete" if this is intended.')
-                    removed, keep = set(), prev
-            try:
-                r = sync_target(name, ip, cfg, copy, tmpl, removed, leavers, allow_bulk, purge or force, full_scan and not did_full, manual=frozenset(norm(x) for x in pend.get(ip, [])))
-                if pend.get(ip): pending_clear(ip, pend[ip])
-                did_full = did_full or full_scan
-                results[name] = r
-                if not purge:
-                    snap[ip] = sorted(keep | ids) if keep else sorted(ids); save_json(SNAP_FILE, snap)
-                txt = f'+{r["added"]} users, {r["fingers"]} fingerprints, {r["faces"]} faces' + (f', -{r["left"]} leavers' if r['left'] else '') + (f', -{r["deleted"]} deleted' if r['deleted'] else '') + (f', backup +{r["scanned"]}' if r['scanned'] else '')
-                set_last(ip, txt + f'  ({datetime.now():%H:%M})'); log(f'{name} {ip}: {txt}')
-            except Exception as e:
-                failed.append(name); set_last(ip, f'FAILED ({e})'); log(f'{name} {ip}: FAILED ({e}) - will retry next cycle')
-        if not STOP.is_set():                                             # back up what is on the Enroller BEFORE anything is removed from it
-            backed = set()
-            for u in copy:
-                try: save_backup(u, tmpl(u['id']), f'Enroller {cfg["enroller"]}'); backed.add(u['id'])
-                except Exception as e: log(f'Enroller: backup of ID {u["id"]} failed ({e})')
-            confirmed = set()
-            if purge and copy and targets and not failed:                 # on EVERY machine with all templates, and backed up
-                confirmed = backed & set.intersection(*(r['ok'] for r in results.values())) if results else set()
-            elif purge and copy and failed:
-                log(f'Enroller: {len(copy)} users stay on the Enroller until these machines are reachable: {", ".join(failed)}')
-            lv = [u for u in users if norm(u['id']) in leavers]
-            todo = [u for u in users if u['id'] in confirmed]
-            if lv and len(lv) > BULK_LIMIT and not allow_bulk:
-                log(f'Enroller: {len(lv)} leavers NOT deleted (more than {BULK_LIMIT} at once). Tick "Allow bulk delete" if this is correct.'); lv = []
-            for u in lv:
-                if u['id'] not in backup_ids():
-                    try: save_backup(u, tmpl(u['id']), f'Enroller {cfg["enroller"]}')
-                    except Exception as e: log(f'Enroller: backup of leaver {u["id"]} failed ({e})')
-            if todo or lv:
-                try:
-                    src.disable()
-                    for u in todo: src.delete(u['id']); ev('DELETE', u['id'], u['name'], 'Enroller', f'removed from the Enroller after transfer to {len(results)} machine(s)')
-                    for u in lv:
-                        end = LIST['emp'].get(norm(u['id'])); src.delete(u['id']); ev('DELETE', u['id'], u['name'], 'Enroller', f'leaver - service end {end:%d %b %Y}' if end else 'leaver')
-                        mark_deleted(u['id'], f'service end {end:%d %b %Y}' if end else 'leaver')
-                    src.refresh(); src.enable()
-                    set_last(cfg['enroller'], f'{len(todo)} removed after transfer' + (f', {len(lv)} leavers' if lv else '') + f'  ({datetime.now():%H:%M})')
-                    log(f'Enroller {cfg["enroller"]}: {len(todo)} users removed after transfer' + (f', {len(lv)} leavers deleted' if lv else ''))
-                except Exception as e:
-                    log(f'Enroller clean-up: FAILED ({e})')
-    finally:
-        src.close(); flush_events()
-    return did_full
 
 
 # ---------------------------------------------------------------- machines that are connected for the punch logs only
-def log_only_machines(cfg): return [m for m in cfg['machines'] if m['ip'] and m.get('logs', True) and not m.get('on')]
+def log_only_machines(cfg): return [m for m in cfg['machines'] if m['ip'] and m.get('logs', True)]
 
 
 def collect_logs_only(cfg):
-    """Enroll not ticked, Punch logs ticked: read the attendance records and the counts. Nothing is changed on the machine."""
+    """Punch logs ticked: read the attendance records and the counts. Nothing is changed on the machine."""
     for m in log_only_machines(cfg):
         if STOP.is_set(): break
         name, ip = m['name'], m['ip']
@@ -1452,122 +1093,25 @@ def collect_logs_only(cfg):
                 if c.get('logs') is None and recs: c['logs'] = len(recs)
                 MINFO[ip] = dict(c, time=time.time())
             finally: d.close()
-            set_last(ip, f'punch logs only: +{new}  ({datetime.now():%H:%M})')
+            set_last(ip, f'punch logs: +{new}  ({datetime.now():%H:%M})')
             if new: log(f'{name} {ip}: +{new} punch logs')
         except Exception as e: set_last(ip, f'FAILED ({e})'); log(f'{name} {ip}: punch logs FAILED ({e})')
 
 
-# ---------------------------------------------------------------- delete an employee from every machine at once
-PENDING_FILE = os.path.join(APP, 'pending_delete.json')            # ip -> IDs that still have to be deleted there (the machine was offline)
 
 
-def pending_load(): return load_json(PENDING_FILE, {})
 
 
-def pending_add(ip, ids):
-    p = pending_load(); p[ip] = sorted(set(p.get(ip, [])) | {str(i) for i in ids}); save_json(PENDING_FILE, p)
 
 
-def pending_clear(ip, ids):
-    p = pending_load(); left = sorted(set(p.get(ip, [])) - {str(i) for i in ids})
-    if left: p[ip] = left
-    else: p.pop(ip, None)
-    save_json(PENDING_FILE, p)
 
 
-def delete_now(ids, tg):
-    """Delete these employee IDs (user, fingerprints, face, card) from every machine in tg = [(name, ip)] right now. A copy stays in the backup.
-    A machine that cannot be reached is remembered and the sync deletes there as soon as it is back. -> list of text lines."""
-    want, lines = {norm(i) for i in ids}, []
-    for name, ip in tg:
-        try: d = Dev(ip, cfg['port'], cfg['comm_key'])
-        except Exception as e:
-            pending_add(ip, ids); lines.append(f'{name} {ip}: NOT reachable ({e}) - will be deleted there as soon as it is reachable'); continue
-        try:
-            hit = 0
-            try:
-                d.disable()
-                for u in [x for x in d.users() if norm(x['id']) in want]:
-                    if u['id'] not in backup_ids():
-                        try: save_backup(u, d.templates(u['id']), name)
-                        except Exception as e: log(f'{name}: backup of ID {u["id"]} failed ({e})')
-                    d.delete(u['id']); hit += 1; ev('DELETE', u['id'], u['name'], name, 'deleted now (delete box)'); mark_deleted(u['id'], 'deleted by hand')
-                if hit: d.refresh()
-            finally:
-                try: d.enable()
-                except Exception: pass
-            pending_clear(ip, ids); lines.append(f'{name} {ip}: ' + (f'deleted ({hit})' if hit else 'was not on this machine'))
-        except Exception as e:
-            pending_add(ip, ids); lines.append(f'{name} {ip}: FAILED ({e}) - the sync will try again')
-        finally: d.close()
-    flush_events()
-    return lines
 
 
-# ---------------------------------------------------------------- restore: put enrollments from the backup back on the machines
-def backup_people(path=None):
-    """Active employees of the backup (this PC's backup, or a backup .db / .zip file) with all templates -> list of dicts."""
-    tmp = None
-    try:
-        if path:
-            if not os.path.isfile(path): raise ValueError('backup file not found')
-            if path.lower().endswith('.zip'):
-                tmp = tempfile.mkdtemp()
-                with zipfile.ZipFile(path) as z: z.extract('enroll_backup.db', tmp)
-                path = os.path.join(tmp, 'enroll_backup.db')
-        c = sqlite3.connect(path or db_path(), timeout=30)
-        try:
-            out = []
-            for i, n, pr, pw, card, fp, face in c.execute("SELECT id, name, priv, pw, card, fp, face FROM users WHERE status = 'active' ORDER BY id"):
-                out.append({'id': i, 'name': n or '', 'priv': int(pr or 0), 'pw': pw or '', 'card': card if card not in (None, '', '0') else '', 'en': True,
-                            'fp': [(int(f), d) for f, d in (json.loads(fp) if fp else [])], 'face': tuple(json.loads(face)) if face else None})
-            return out
-        finally:
-            c.close()
-    except (zipfile.BadZipFile, KeyError, sqlite3.DatabaseError): raise ValueError('this is not an Enroll Sync backup file')
-    finally:
-        if tmp: shutil.rmtree(tmp, ignore_errors=True)
 
 
-def restore_to(name, ip, people, overwrite):
-    """Write the people (user + fingerprints + face + card) to one machine. Employees already there are left alone unless `overwrite`."""
-    d = Dev(ip, cfg['port'], cfg['comm_key'])
-    r = {'done': 0, 'skipped': 0, 'failed': 0}
-    try:
-        try:
-            d.disable(); have = {u['id'] for u in d.users()}
-            for p in people:
-                if p['id'] in have and not overwrite: r['skipped'] += 1; continue
-                try:
-                    d.set_user(p)
-                    for fid, data in p['fp']: d.set_fp(p['id'], fid, data)
-                    if p['face']: d.set_face(p['id'], p['face'])
-                    r['done'] += 1
-                    ev('RESTORE', p['id'], p['name'], name, 'restored from backup: ' + (', '.join(b for b in (f'{len(p["fp"])} fingerprint(s)' if p['fp'] else '', 'face' if p['face'] else '', 'RFID card ' + str(p['card']) if p['card'] else '') if b) or 'user data only'))
-                except Exception as e:
-                    r['failed'] += 1; log(f'{name} {ip}: restore of ID {p["id"]} failed ({e})')
-            d.refresh()
-        finally:
-            try: d.enable()
-            except Exception: pass
-    finally:
-        d.close()
-    return r
 
 
-def run_restore(people, tgts, overwrite, label):
-    lv = leavers_now(cfg); ppl = [p for p in people if norm(p['id']) not in lv]
-    log(f'Restore from {label}: {len(ppl)} employees' + (f' ({len(people) - len(ppl)} leavers skipped)' if len(ppl) != len(people) else ''))
-    lines = []
-    for name, ip in tgts:
-        try:
-            r = restore_to(name, ip, ppl, overwrite); txt = f'{r["done"]} restored, {r["skipped"]} already there, {r["failed"]} failed'
-            set_last(ip, f'restore: {txt}  ({datetime.now():%H:%M})')
-        except Exception as e:
-            txt = f'FAILED ({e})'; set_last(ip, f'restore FAILED ({e})')
-        log(f'{name} {ip}: restore - {txt}'); lines.append(f'{name} ({ip}): {txt}')
-    flush_events()
-    return lines
 
 
 # ---------------------------------------------------------------- window
@@ -1710,7 +1254,7 @@ def _walk(w):
 
 
 def apply_lock():
-    try: free = {str(rf), str(rt), str(rid), str(qs), str(pg_from), str(pg_to), str(pg_id), str(del_ids), str(mt_box), str(mt_n), str(mt_save)}                                                               # the report date filters only choose what to look at
+    try: free = {str(pg_from), str(pg_to), str(pg_id), str(mt_box), str(mt_n), str(mt_save)}                                                               # the report date filters only choose what to look at
     except NameError: free = set()
     st = ['!disabled'] if EDIT['on'] else ['disabled']
     for w in _walk(root):
@@ -1762,7 +1306,7 @@ hd = tk.Frame(root, bg='white'); hd.pack(fill='x')
 if logo: tk.Label(hd, image=logo, bg='white').pack(side='left', padx=(18, 14), pady=4)
 tb = tk.Frame(hd, bg='white'); tb.pack(side='left')
 tk.Label(tb, text='Enroll Sync', font=('Segoe UI', 21, 'bold'), fg=INK, bg='white').pack(anchor='w')
-tk.Label(tb, text='Servis Tyres  |  UFace 800 / 900 enrollment transfer, backup and reports', font=('Segoe UI', 9), fg=MUTED, bg='white').pack(anchor='w')
+tk.Label(tb, text='Servis Tyres  |  UFace 800 / 900 punch logs and Decibel verification reports', font=('Segoe UI', 9), fg=MUTED, bg='white').pack(anchor='w')
 pill = tk.Label(hd, text='\u25cf  STOPPED', font=('Segoe UI', 10, 'bold'), fg=INK, bg='#eeeeee', padx=16, pady=6); pill.pack(side='right', padx=18)
 ttk.Button(hd, text='Exit', style='Primary.TButton', command=lambda: exit_app()).pack(side='right', padx=(0, 4))
 edit_btn = ttk.Button(hd, text='Unlock to edit', command=lambda: toggle_edit()); edit_btn.pack(side='right', padx=(0, 4))
@@ -1797,32 +1341,23 @@ for _k in ('<Control-Tab>', '<Control-Shift-Tab>', '<Control-ISO_Left_Tab>', '<C
     except tk.TclError: pass   # ISO_Left_Tab sirf Linux/X11 par hota hai
 # buttons of the Connectivity tab stay visible at the bottom of the tab; everything above them scrolls
 bt = tk.Frame(tab_conn, bg='#f6f6f6', highlightthickness=1, highlightbackground=LINE); bt.pack(side='bottom', fill='x')
-ttk.Button(bt, text='Save + Start auto sync', style='Primary.TButton', command=lambda: start_auto()).pack(side='left', padx=(12, 0), pady=8)
-ttk.Button(bt, text='Sync now', command=lambda: sync_now()).pack(side='left', padx=8, pady=8)
+ttk.Button(bt, text='Save + Start auto logs', style='Primary.TButton', command=lambda: start_auto()).pack(side='left', padx=(12, 0), pady=8)
+ttk.Button(bt, text='Collect logs now', command=lambda: sync_now()).pack(side='left', padx=8, pady=8)
 ttk.Button(bt, text='Stop', command=lambda: stop_sync()).pack(side='left', pady=8)
-ttk.Button(bt, text='Re-copy all fingerprints + faces', command=lambda: guarded(lambda: sync_now(True), 'Re-copy all fingerprints + faces to the machines')).pack(side='left', padx=8, pady=8)
 bc, br, bm = scroll_tab(tab_conn), scroll_tab(tab_rep), scroll_tab(tab_mail)
 bd = tab_data                                                                     # Data (employee list) is now a normal tab
 
 # ---- settings variables
 S = lambda k: tk.StringVar(value=str(cfg[k])); B = lambda k: tk.BooleanVar(value=bool(cfg[k]))
-enr, interval, comm, purge_v, bulk_v = S('enroller'), S('interval'), S('comm_key'), B('purge'), B('bulk')
-list_url, list_min, del_lv, dc_user, dc_pass = S('list_url'), S('list_min'), B('del_leavers'), S('dc_user'), S('dc_pass')
-wh_url, lb_url, rep_dir = S('wh_url'), S('lb_url'), S('rep_dir')
+interval, comm = S('interval'), S('comm_key')
+list_url, dc_user, dc_pass = S('list_url'), S('dc_user'), S('dc_pass')
+wh_url, lb_url, rep_dir, rep_min, rep_auto = S('wh_url'), S('lb_url'), S('rep_dir'), S('rep_min'), B('rep_auto')
 mail_on, mail_to, mail_server, mail_port, mail_user, mail_pass, mail_time = B('mail_on'), S('mail_to'), S('mail_server'), S('mail_port'), S('mail_user'), S('mail_pass'), S('mail_time')
-bdir = tk.StringVar(value=cfg['backup_dir'] or os.path.dirname(db_path()))
 
 # ================================================================ Connectivity tab
-c1o, c1 = make_card(bc, 'Enroller machine'); c1o.pack(fill='x', padx=12, pady=(10, 6))
-r1 = tk.Frame(c1, bg='white'); r1.pack(fill='x')
-lbl(r1, 'Enroller Machine IP', fg=INK, font=FB).pack(side='left'); ttk.Entry(r1, textvariable=enr, width=18, font=('Segoe UI', 11)).pack(side='left', padx=10)
-enr_st = lbl(r1, '-', width=16, anchor='w'); enr_st.pack(side='left'); enr_last = lbl(r1, '', font=('Segoe UI', 9)); enr_last.pack(side='left')
-note(c1, 'New enrollments are done on this machine. They are copied to the machines below and then removed from it (see Options).').pack(anchor='w', pady=(6, 0))
-enr_info = lbl(c1, '', font=('Segoe UI', 9)); enr_info.pack(anchor='w', pady=(4, 0))
-
 c2o, c2 = make_card(bc, 'Machines  (IN / OUT / Colony gates)'); c2o.pack(fill='x', padx=12, pady=6)
 minner = tk.Frame(c2, bg='white'); minner.pack(fill='x')
-for c, t in enumerate(('Enroll', 'Punch logs', 'Machine name', 'IP address', 'Connectivity', 'UserCount', 'Fp Count', 'Fc Count', 'Log Count', 'Last sync', '')): lbl(minner, t, font=('Segoe UI', 9, 'bold')).grid(row=0, column=c, sticky='w', padx=(0, 8), pady=(0, 4))
+for c, t in enumerate(('Punch logs', 'Machine name', 'IP address', 'Connectivity', 'UserCount', 'Log Count', 'Last sync', '')): lbl(minner, t, font=('Segoe UI', 9, 'bold')).grid(row=0, column=c, sticky='w', padx=(0, 8), pady=(0, 4))
 mrows = []
 
 
@@ -1834,8 +1369,8 @@ def regrid():
 def add_row(m=None):
     m = m or {'name': f'Machine {len(mrows) + 1}', 'ip': '', 'on': True, 'logs': True}
     r = {'on': tk.BooleanVar(value=bool(m.get('on', True))), 'logs': tk.BooleanVar(value=bool(m.get('logs', True))), 'name': tk.StringVar(value=m.get('name', '')), 'ip': tk.StringVar(value=m.get('ip', ''))}
-    r['st'] = lbl(minner, '-', width=14, anchor='w'); r['last'] = lbl(minner, '', font=('Segoe UI', 9), width=30, anchor='w'); r['cnt'] = [lbl(minner, '-', width=9, anchor='center', fg=INK) for _ in range(4)]
-    r['w'] = [ttk.Checkbutton(minner, variable=r['on'], style='Card.TCheckbutton'), ttk.Checkbutton(minner, variable=r['logs'], style='Card.TCheckbutton'), ttk.Entry(minner, textvariable=r['name'], width=16), ttk.Entry(minner, textvariable=r['ip'], width=16),
+    r['st'] = lbl(minner, '-', width=14, anchor='w'); r['last'] = lbl(minner, '', font=('Segoe UI', 9), width=30, anchor='w'); r['cnt'] = [lbl(minner, '-', width=9, anchor='center', fg=INK) for _ in range(2)]
+    r['w'] = [ttk.Checkbutton(minner, variable=r['logs'], style='Card.TCheckbutton'), ttk.Entry(minner, textvariable=r['name'], width=16), ttk.Entry(minner, textvariable=r['ip'], width=16),
               r['st'], *r['cnt'], r['last'], ttk.Button(minner, text='\u2715', width=3, style='Ghost.TButton', command=lambda r=r: remove_row(r))]
     mrows.append(r); regrid(); apply_lock()
 
@@ -1848,31 +1383,14 @@ def remove_row(r):
 for _m in cfg['machines']: add_row(_m)
 mb = tk.Frame(c2, bg='white'); mb.pack(fill='x', pady=(8, 0))
 ttk.Button(mb, text='+ Add machine', command=lambda: add_row()).pack(side='left'); ttk.Button(mb, text='Refresh counts', command=lambda: refresh_counts()).pack(side='left', padx=(8, 0))
-note(mb, 'Enroll = this machine receives the new enrollments from the Enroller (users, fingerprints, faces, cards).  Punch logs = the attendance records of this machine are collected. '
-         'Only Punch logs ticked = the machine is connected for the logs only, nothing is ever changed on it.  \u2715 = remove the machine from the list.', wrap=640).pack(side='left', padx=14)
+note(mb, 'Punch logs = the attendance records of this machine are collected (nothing is ever changed on the machine).  \u2715 = remove the machine from the list.', wrap=640).pack(side='left', padx=14)
 
 c3o, c3 = make_card(bc, 'Options'); c3o.pack(fill='x', padx=12, pady=6)
 r3 = tk.Frame(c3, bg='white'); r3.pack(fill='x')
 lbl(r3, 'Check every').pack(side='left'); ttk.Entry(r3, textvariable=interval, width=6, justify='center').pack(side='left', padx=6); lbl(r3, 'seconds').pack(side='left', padx=(0, 22))
 lbl(r3, 'Comm Key').pack(side='left'); ttk.Entry(r3, textvariable=comm, width=8, justify='center').pack(side='left', padx=6)
-ttk.Checkbutton(c3, text='Delete from the Enroller after the enrollment is on every machine and saved in the backup', variable=purge_v, style='Card.TCheckbutton').pack(anchor='w', pady=(8, 2))
-ttk.Checkbutton(c3, text='Allow bulk delete (more than 20 leavers / deletions at once)', variable=bulk_v, style='Card.TCheckbutton').pack(anchor='w', pady=2)
-
-# ---- delete an employee from all machines at once
-x1o, x1 = make_card(bc, 'Delete an employee from all machines now'); x1o.pack(fill='x', padx=12, pady=6)
-del_ids, del_enr, del_res = tk.StringVar(), tk.BooleanVar(value=True), tk.StringVar()
-rdl = tk.Frame(x1, bg='white'); rdl.pack(fill='x')
-lbl(rdl, 'Employee ID', fg=INK, font=FB).pack(side='left'); ttk.Entry(rdl, textvariable=del_ids, width=30, font=('Segoe UI', 11)).pack(side='left', padx=10)
-ttk.Button(rdl, text='Delete from all machines', style='Primary.TButton', command=lambda: delete_box()).pack(side='left')
-tk.Checkbutton(x1, text='Also delete from the Enroller machine', variable=del_enr, bg='white', activebackground='white', fg=MUTED, font=FN, bd=0, highlightthickness=0).pack(anchor='w', pady=(6, 0))
-note(x1, 'Type one employee ID (or several, separated by a comma). The user with fingerprints, face and card is deleted from every machine in the list at once. '
-         'A copy stays in the backup. A machine that is offline is remembered and the sync deletes there as soon as it is back.').pack(anchor='w', pady=(4, 0))
-tk.Label(x1, textvariable=del_res, bg='white', fg=INK, font=FN, justify='left', wraplength=980).pack(anchor='w', pady=(4, 0))
 
 busy, auto_t = threading.Lock(), [None]
-
-
-def targets(): return [(m['name'], m['ip']) for m in cfg['machines'] if m['on'] and m['ip']]
 
 
 def refresh_counts():
@@ -1886,7 +1404,6 @@ def refresh_counts():
                     d = Dev(m['ip'], cfg['port'], cfg['comm_key'])
                     try:
                         c = d.counts()
-                        if c.get('users') is None: c['users'] = len(d.users())
                         if c.get('logs') is None: c['logs'] = len(d.logs())
                         MINFO[m['ip']] = dict(c, time=time.time())
                     finally: d.close()
@@ -1895,43 +1412,17 @@ def refresh_counts():
     threading.Thread(target=work, daemon=True).start()
 
 
-def delete_box():
-    ids = [x for x in re.split(r'[;,\s]+', del_ids.get().strip()) if x]
-    if not ids: messagebox.showinfo('Delete', 'Type the employee ID first (several IDs: separate them with a comma).'); return
-    tg = [(r['name'].get().strip() or 'Machine', r['ip'].get().strip()) for r in mrows if r['ip'].get().strip()]
-    if del_enr.get() and enr.get().strip(): tg.append(('Enroller', enr.get().strip()))
-    if not tg: messagebox.showinfo('Delete', 'No machine is entered.'); return
-    if not messagebox.askyesno('Delete from all machines', 'Delete ID ' + ', '.join(ids) + ' (user, fingerprints, face, card) from ' + str(len(tg)) + ' machine(s) NOW?\n\nA copy stays in the backup.', icon='warning'): return
-    if not ask_password('Delete from all machines'): return
-    del_res.set('Deleting ... (if a sync is running right now, the deletion starts as soon as it is finished)'); out = []
-
-    def work():
-        got = busy.acquire(timeout=900)
-        try: out.append('\n'.join(delete_now(ids, tg)) if got else 'FAILED: a sync is still running - try again.')
-        except Exception as e:
-            out.append(f'FAILED: {e}'); log(f'Delete box FAILED: {e}')
-        finally:
-            if got: busy.release()
-
-    def wait():
-        if not out: root.after(500, wait); return
-        del_res.set(out[0]); log('Delete box: ' + out[0].replace('\n', ' | ')); del_ids.set('')
-
-    threading.Thread(target=work, daemon=True).start(); wait()
-
-
 def save():
     """Writes the settings. A change needs the password; when nothing was changed nothing is asked."""
     try:
         mt = datetime.strptime(mail_time.get().strip(), '%H:%M').strftime('%H:%M')      # 8:00 is kept as 08:00
-        new = dict(enroller=enr.get().strip(), interval=max(10, int(interval.get())), comm_key=int(comm.get()), bulk=bulk_v.get(), purge=purge_v.get(),
-                   list_url=list_url.get().strip(), wh_url=wh_url.get().strip(), lb_url=lb_url.get().strip(), rep_dir=rep_dir.get().strip(), list_min=max(1, int(list_min.get())), del_leavers=del_lv.get(), dc_user=dc_user.get().strip(), dc_pass=dc_pass.get(),
+        new = dict(interval=max(10, int(interval.get())), comm_key=int(comm.get()),
+                   list_url=list_url.get().strip(), wh_url=wh_url.get().strip(), lb_url=lb_url.get().strip(), rep_dir=rep_dir.get().strip(), rep_min=max(1, int(rep_min.get())), list_min=max(1, int(rep_min.get())), rep_auto=rep_auto.get(), dc_user=dc_user.get().strip(), dc_pass=dc_pass.get(),
                    mail_on=mail_on.get(), mail_to=mail_to.get().strip(), mail_server=mail_server.get().strip(), mail_port=int(mail_port.get()), mail_user=mail_user.get().strip(),
                    mail_pass=mail_pass.get(), mail_time=mt)
     except ValueError:
         messagebox.showerror('Check settings', 'Seconds, minutes, Comm Key and port must be numbers, and the e-mail time must look like 20:00'); return False
     new['machines'] = [{'name': r['name'].get().strip() or 'Machine', 'ip': r['ip'].get().strip(), 'on': r['on'].get(), 'logs': r['logs'].get()} for r in mrows]
-    new['backup_dir'] = '' if bdir.get().strip() == os.path.dirname(os.path.join(APP, 'Backup', 'x')) else bdir.get().strip()
     changed = any(cfg.get(k) != v for k, v in new.items())
     if changed and not EDIT['on'] and not ask_password('Save the changed settings'): return False
     cfg.update(new); save_json(CFG_FILE, cfg)
@@ -1939,38 +1430,32 @@ def save():
     return True
 
 
-def cycle(force=False, list_now=False, full=False):
-    if not busy.acquire(blocking=False): log('A sync is already running.'); return
-    try:
-        if cfg['list_url'].strip() and (list_now or time.time() >= LIST['next']): refresh_list(cfg, manual=list_now)          # the employee list is refreshed on its own timer
-        due = time.time() - float(cfg.get('last_full') or 0) > float(cfg['scan_hours']) * 3600
-        try:
-            if cfg['enroller'] and targets() and run_cycle(cfg, targets(), cfg['bulk'], force, leavers_now(cfg), full or due): cfg['last_full'] = time.time(); save_json(CFG_FILE, cfg)
-        finally: collect_logs_only(cfg)                                       # machines that are only used for the punch logs
+def cycle():
+    """Collect the punch logs of the machines (the reports have their own timer)."""
+    if not busy.acquire(blocking=False): log('A log collection is already running.'); return
+    try: collect_logs_only(cfg)
     except Exception as e: log(f'Error: {e}')
     finally: busy.release()
 
 
 def sync_now(force=False, full=False):
     if not save(): return
-    if targets() and not cfg['enroller']: messagebox.showinfo('Enroll Sync', 'Enter the Enroller Machine IP'); return
-    if not targets() and not log_only_machines(cfg): messagebox.showinfo('Enroll Sync', 'Enter at least one machine IP and tick Enroll or Punch logs'); return
+    if not log_only_machines(cfg): messagebox.showinfo('Enroll Sync', 'Enter at least one machine IP and tick Punch logs'); return
     if not (auto_t[0] and auto_t[0].is_alive()): STOP.clear()
-    threading.Thread(target=cycle, args=(force, True, full), daemon=True).start()
+    threading.Thread(target=cycle, daemon=True).start()
 
 
 def loop():
     while not STOP.is_set():
         cycle(); STOP.wait(cfg['interval'])
-    log('Auto sync stopped')
+    log('Auto log collection stopped')
 
 
 def start_auto():
     if not save(): return
-    if targets() and not cfg['enroller']: messagebox.showinfo('Enroll Sync', 'Enter the Enroller IP (needed for the machines with Enroll ticked)'); return
-    if not targets() and not log_only_machines(cfg): messagebox.showinfo('Enroll Sync', 'Enter at least one machine IP and tick Enroll or Punch logs'); return
-    if auto_t[0] and auto_t[0].is_alive() and not STOP.is_set(): log('Auto sync is already running.'); return
-    STOP.clear(); auto_t[0] = threading.Thread(target=loop, daemon=True); auto_t[0].start(); log(f'Auto sync started (every {cfg["interval"]} s)')
+    if not log_only_machines(cfg): messagebox.showinfo('Enroll Sync', 'Enter at least one machine IP and tick Punch logs'); return
+    if auto_t[0] and auto_t[0].is_alive() and not STOP.is_set(): log('Auto log collection is already running.'); return
+    STOP.clear(); auto_t[0] = threading.Thread(target=loop, daemon=True); auto_t[0].start(); log(f'Auto log collection started (every {cfg["interval"]} s)')
 
 
 # ================================================================ Data tab: employee list
@@ -1980,9 +1465,6 @@ lbl(lc, 'Decibel User ID', width=18, anchor='w').pack(side='left'); ttk.Entry(lc
 lbl(lc, 'Password').pack(side='left'); dc_pw_e = ttk.Entry(lc, textvariable=dc_pass, width=22, show='*'); dc_pw_e.pack(side='left', padx=8)
 dc_show = tk.BooleanVar(value=False)
 tk.Checkbutton(lc, text='Show', variable=dc_show, bg='white', activebackground='white', fg=MUTED, font=FN, bd=0, highlightthickness=0, command=lambda: dc_pw_e.config(show='' if dc_show.get() else '*')).pack(side='left')
-lo = tk.Frame(d1, bg='white'); lo.pack(fill='x', pady=3)
-lbl(lo, 'Download again every', width=18, anchor='w').pack(side='left'); ttk.Entry(lo, textvariable=list_min, width=6, justify='center').pack(side='left', padx=(0, 6)); lbl(lo, 'minutes').pack(side='left', padx=(0, 22))
-ttk.Checkbutton(lo, text='Delete leavers (service end date before today)', variable=del_lv, style='Card.TCheckbutton').pack(side='left')
 list_status, lv_sig = tk.StringVar(value=LIST['result']), [None]
 
 
@@ -2193,13 +1675,14 @@ def mt_poll():
 mt_run.config(command=run_mail_test); mt_poll()
 
 
-# ================================================================ Verification Reports tab: Work Hour + Leave Balance report links (taken from Slip Kiosk), then backup / punch logs / activity reports
+# ================================================================ Verification Reports tab: Employee list + Work Hour + Leave Balance reports with an automatic timer, then punch logs
 REP_DIR_DEFAULT = os.path.join(APP, 'Reports')
 v1o, v1 = make_card(br, 'Verification reports  (Decibel links)'); v1o.pack(fill='x', padx=12, pady=(10, 6))
-note(v1, 'Work Hour (WH) and Leave Balance (LB) reports. The tool logs in to Decibel with the User ID / Password of the Login tab, opens the link, and saves the downloaded report as '
-         '\"WH <date>\" / \"LB <date>\" in the folder below (same names the Slip Kiosk app reads). Any other Excel / CSV link or a file path also works.').pack(anchor='w', pady=(0, 8))
-vstat = {'WH': tk.StringVar(value=''), 'LB': tk.StringVar(value='')}
-vbusy = {'WH': False, 'LB': False}
+note(v1, 'Three reports: Employee list, Work Hour (WH) and Leave Balance (LB). The tool logs in to Decibel with the User ID / Password of the Login tab, opens each link and updates the data. '
+         'WH and LB are saved as "WH <date>" / "LB <date>" in the reports folder (the names the Slip Kiosk app reads). Any other Excel / CSV link or a file path also works.').pack(anchor='w', pady=(0, 8))
+vstat = {'EMP': tk.StringVar(value=''), 'WH': tk.StringVar(value=''), 'LB': tk.StringVar(value='')}
+REP_LOCK = threading.Lock()                                                      # the three reports run one after another, never at the same time
+REP_NEXT = [time.time() + 20]
 
 
 def rep_folder():
@@ -2214,34 +1697,54 @@ def fetch_report_bytes(url):
         if 'originate.aspx' in url.lower() or 'report' in url.lower() or cfg.get('dc_user'): return decibel_download(url, cfg.get('dc_user', ''), cfg.get('dc_pass', ''), cfg.get('login_url', ''))
         req = urllib.request.Request(url, headers={'User-Agent': 'EnrollSync', 'Cache-Control': 'no-cache'})
         with urllib.request.urlopen(req, timeout=60) as r: return r.read()
-    with open(url.strip('\"'), 'rb') as f: return f.read()
+    with open(url.strip('"'), 'rb') as f: return f.read()
+
+
+def run_report(kind):
+    """Download one report now (EMP = employee list, WH, LB). Returns the status text. Called by the buttons and by the timer."""
+    try:
+        if kind == 'EMP':
+            if not cfg['list_url'].strip(): msg = 'No link'
+            else: refresh_list(cfg, manual=True); msg = f'{datetime.now():%d %b %H:%M}  {LIST["result"]}'
+        else:
+            url = ((cfg.get('wh_url') if kind == 'WH' else cfg.get('lb_url')) or '').strip()
+            if not url: msg = 'No link'
+            else:
+                raw = fetch_report_bytes(url)
+                ext = '.xlsx' if raw[:2] == b'PK' else ('.csv' if raw[:1] not in (b'<', b'\xd0') and b',' in raw[:400] and b'<' not in raw[:50] else '.xls')
+                path = os.path.join(rep_folder(), f'{kind} {datetime.now():%d %b %Y}{ext}')
+                with open(path + '.tmp', 'wb') as f: f.write(raw)
+                os.replace(path + '.tmp', path)
+                msg = f'Saved {datetime.now():%d %b %H:%M}: {os.path.basename(path)} ({len(raw) // 1024} KB)'; log(f'{kind} report saved: {path}')
+    except Exception as e:
+        msg = f'FAILED {datetime.now():%d %b %H:%M}: {e}'; log(f'{kind} report download failed: {e}')
+    vstat[kind].set(msg); return msg
+
+
+def run_all_reports():
+    with REP_LOCK:
+        for k in ('EMP', 'WH', 'LB'):
+            vstat[k].set('Downloading ...'); run_report(k)
+    REP_NEXT[0] = time.time() + max(1, int(cfg.get('rep_min') or 60)) * 60
 
 
 def download_vreport(kind):
-    if vbusy[kind]: return
     if not save(): return
-    url = (cfg.get('wh_url') if kind == 'WH' else cfg.get('lb_url')) or ''
-    vbusy[kind] = True; vstat[kind].set('Downloading ...')
-
     def work():
-        try:
-            raw = fetch_report_bytes(url)
-            ext = '.xlsx' if raw[:2] == b'PK' else ('.csv' if raw[:1] not in (b'<', b'\xd0') and b',' in raw[:400] and b'<' not in raw[:50] else '.xls')
-            path = os.path.join(rep_folder(), f'{kind} {datetime.now():%d %b %Y}{ext}')
-            with open(path + '.tmp', 'wb') as f: f.write(raw)
-            os.replace(path + '.tmp', path)
-            msg = f'Saved {datetime.now():%d %b %H:%M}: {os.path.basename(path)} ({len(raw) // 1024} KB)'; log(f'{kind} report saved: {path}')
-        except Exception as e:
-            msg = f'Failed: {e}'; log(f'{kind} report download failed: {e}')
-        vbusy[kind] = False; vstat[kind].set(msg)
+        if REP_LOCK.locked(): vstat[kind].set('Another report download is running - try again in a moment'); return
+        with REP_LOCK: vstat[kind].set('Downloading ...'); run_report(kind)
     threading.Thread(target=work, daemon=True).start()
 
 
-for _lbl, _k, _var in (('Work Hour report link', 'WH', wh_url), ('Leave Balance report link', 'LB', lb_url)):
+def run_all_now():
+    if save(): threading.Thread(target=run_all_reports, daemon=True).start()
+
+
+for _lbl, _k, _var in (('Employee list link', 'EMP', list_url), ('Work Hour report link', 'WH', wh_url), ('Leave Balance report link', 'LB', lb_url)):
     _r = tk.Frame(v1, bg='white'); _r.pack(fill='x', pady=3)
     lbl(_r, _lbl, fg=INK, font=FB, width=24, anchor='w').pack(side='left'); ttk.Entry(_r, textvariable=_var).pack(side='left', fill='x', expand=True)
-    ttk.Button(_r, text='Download ' + _k, style='Primary.TButton', command=lambda k=_k: download_vreport(k)).pack(side='left', padx=(8, 0))
-    tk.Label(v1, textvariable=vstat[_k], bg='white', fg=MUTED, font=('Segoe UI', 9)).pack(anchor='w', padx=(190, 0))
+    ttk.Button(_r, text='Download ' + {'EMP': 'list', 'WH': 'WH', 'LB': 'LB'}[_k], style='Primary.TButton', command=lambda k=_k: download_vreport(k)).pack(side='left', padx=(8, 0))
+    tk.Label(v1, textvariable=vstat[_k], bg='white', fg=MUTED, font=('Segoe UI', 9), wraplength=900, justify='left').pack(anchor='w', padx=(190, 0))
 _fr = tk.Frame(v1, bg='white'); _fr.pack(fill='x', pady=(8, 0))
 lbl(_fr, 'Reports folder', fg=INK, font=FB, width=24, anchor='w').pack(side='left'); ttk.Entry(_fr, textvariable=rep_dir).pack(side='left', fill='x', expand=True)
 
@@ -2259,179 +1762,37 @@ def open_rep_dir():
 ttk.Button(_fr, text='Browse', command=pick_rep_dir).pack(side='left', padx=(8, 0)); ttk.Button(_fr, text='Open folder', command=open_rep_dir).pack(side='left', padx=(8, 0))
 note(v1, 'Empty folder = the EnrollSync settings folder \\Reports.').pack(anchor='w', pady=(4, 0))
 
-# ================================================================ Reports tab: backup + activity / deletion reports
-b1o, b1 = make_card(br, 'Backup  (fingerprints, face, RFID card of every enrollment)'); b1o.pack(fill='x', padx=12, pady=(10, 6))
-bstat = tk.StringVar(value='-')
-tk.Label(b1, textvariable=bstat, bg='white', fg=INK, font=FB, justify='left').pack(anchor='w')
-note(b1, 'From the first day, every enrollment that is transferred or already on a machine is saved here and kept up to date. Deleted employees stay in the backup (marked as deleted).').pack(anchor='w', pady=(2, 6))
-bf = tk.Frame(b1, bg='white'); bf.pack(fill='x', pady=2)
-lbl(bf, 'Backup folder').pack(side='left'); ttk.Entry(bf, textvariable=bdir).pack(side='left', fill='x', expand=True, padx=8)
+# ---- automatic timer: all three reports
+t1o, t1 = make_card(br, 'Automatic update  (timer)'); t1o.pack(fill='x', padx=12, pady=6)
+_tr = tk.Frame(t1, bg='white'); _tr.pack(fill='x')
+ttk.Checkbutton(_tr, text='Run all 3 reports automatically every', variable=rep_auto, style='Card.TCheckbutton').pack(side='left')
+ttk.Entry(_tr, textvariable=rep_min, width=6, justify='center').pack(side='left', padx=8); lbl(_tr, 'minutes').pack(side='left', padx=(0, 18))
+ttk.Button(_tr, text='Save', command=save).pack(side='left'); ttk.Button(_tr, text='Run all 3 reports now', style='Primary.TButton', command=run_all_now).pack(side='left', padx=8)
+rep_timer_txt = tk.StringVar(value='')
+tk.Label(t1, textvariable=rep_timer_txt, bg='white', fg=INK, font=FN).pack(anchor='w', pady=(8, 0))
 
 
-def pick_dir():
-    d = filedialog.askdirectory(initialdir=bdir.get() or APP)
-    if d: bdir.set(d.replace('/', os.sep)); save()
+def reports_loop():
+    """Background timer: when the time is up the Employee list, Work Hour and Leave Balance reports run one after another and the data is updated."""
+    REP_NEXT[0] = time.time() + 20                                              # first run shortly after the program starts
+    while True:
+        time.sleep(5)
+        try:
+            if cfg.get('rep_auto') and time.time() >= REP_NEXT[0] and not REP_LOCK.locked(): run_all_reports()
+        except Exception as e:
+            log(f'Reports timer: {e}'); REP_NEXT[0] = time.time() + 300
 
 
-ttk.Button(bf, text='Browse', command=pick_dir).pack(side='left')
+def rep_timer_update():
+    if REP_LOCK.locked(): rep_timer_txt.set('Reports are running now ...')
+    elif cfg.get('rep_auto'): rep_timer_txt.set(f'Next automatic run at {datetime.fromtimestamp(REP_NEXT[0]):%H:%M:%S}  (every {cfg.get("rep_min", 60)} minutes)')
+    else: rep_timer_txt.set('Automatic update is switched off')
 
 
+# ================================================================ Verification Reports tab (continued): punch logs
 def save_as(title, name, ext):
     return filedialog.asksaveasfilename(title=title, initialfile=name, defaultextension=ext, filetypes=[(ext.upper().strip('.') + ' file', '*' + ext)])
 
-
-def dl_zip():
-    p = save_as('Save backup', f'Backup_{date.today():%Y-%m-%d}.zip', '.zip')
-    if p:
-        flush_events()
-        try: log(f'Backup saved: {p} ({make_backup_zip(p) // 1024} KB)')
-        except Exception as e: messagebox.showerror('Backup', str(e))
-
-
-def dl_xlsx():
-    p = save_as('Save backup list', f'Backup_list_{date.today():%Y-%m-%d}.xlsx', '.xlsx')
-    if p:
-        try: export_backup_xlsx(p); log(f'Backup list saved: {p}')
-        except Exception as e: messagebox.showerror('Backup', str(e))
-
-
-def open_restore():
-    if not ask_password('Open Restore from backup'): return
-    win = tk.Toplevel(root); win.title('Restore from backup'); win.configure(bg=BG); win.transient(root); win.geometry(f'780x{min(660, _h)}+80+30')
-    outer, body = make_card(win, 'Restore enrollments from the backup'); outer.pack(fill='both', expand=True, padx=12, pady=12)
-    note(body, 'Puts the saved users, fingerprints, faces and RFID cards back on the machines ticked below. Employees whose service end date is before today are skipped. The password is required.', wrap=700).pack(anchor='w', pady=(0, 8))
-    src, path, idv, ow, st = tk.StringVar(value='current'), tk.StringVar(), tk.StringVar(), tk.BooleanVar(value=False), tk.StringVar()
-    rb = lambda text, val: tk.Radiobutton(body, text=text, variable=src, value=val, bg='white', activebackground='white', fg=INK, font=FN, anchor='w', justify='left', wraplength=700)
-    rb(f'The backup of this PC  ({db_path()})', 'current').pack(anchor='w')
-    rb('A backup file from another PC / from the e-mail  (.zip or .db)', 'file').pack(anchor='w', pady=(4, 0))
-    fr = tk.Frame(body, bg='white'); fr.pack(fill='x', pady=(2, 8)); ttk.Entry(fr, textvariable=path).pack(side='left', fill='x', expand=True, padx=(24, 8))
-
-    def browse():
-        p = filedialog.askopenfilename(parent=win, title='Backup file', filetypes=[('Backup', '*.zip *.db'), ('All files', '*.*')])
-        if p: path.set(p.replace('/', os.sep)); src.set('file')
-
-    ttk.Button(fr, text='Browse', command=browse).pack(side='left')
-    lbl(body, 'Only these employee IDs  (comma separated - empty = everybody in the backup)', fg=INK).pack(anchor='w')
-    ttk.Entry(body, textvariable=idv).pack(fill='x', pady=(2, 8))
-    ttk.Checkbutton(body, text='Overwrite employees that are already on the machine  (default: only the missing ones are added)', variable=ow, style='Card.TCheckbutton').pack(anchor='w', pady=(0, 8))
-    lbl(body, 'Restore to', fg=INK, font=FB).pack(anchor='w')
-    grid = tk.Frame(body, bg='white'); grid.pack(fill='x', pady=(2, 4)); tv = []
-    items = ([('Enroller', enr.get().strip(), False)] if enr.get().strip() else []) + [(r['name'].get().strip() or 'Machine', r['ip'].get().strip(), r['on'].get()) for r in mrows if r['ip'].get().strip()]
-    for k, (n, ip, on) in enumerate(items):
-        v = tk.BooleanVar(value=on); tv.append((v, n, ip))
-        ttk.Checkbutton(grid, text=f'{n}  ({ip})', variable=v, style='Card.TCheckbutton').grid(row=k // 2, column=k % 2, sticky='w', padx=(0, 24), pady=2)
-    note(body, 'Tip: restoring to the Enroller is enough while auto sync is running - it copies them to every machine and removes them from the Enroller.', wrap=700).pack(anchor='w', pady=(4, 6))
-    tk.Label(body, textvariable=st, bg='white', fg=INK, font=FN, justify='left', wraplength=700).pack(anchor='w', pady=(4, 0))
-    bar = tk.Frame(body, bg='white'); bar.pack(fill='x', pady=(10, 0))
-    go_b = ttk.Button(bar, text='Start restore', style='Primary.TButton'); go_b.pack(side='left'); ttk.Button(bar, text='Close', command=win.destroy).pack(side='left', padx=8)
-
-    def go():
-        ids = {norm(x) for x in re.split(r'[;,\s]+', idv.get()) if x}
-        tg, use_file, fpath, over = [(n, ip) for v, n, ip in tv if v.get()], src.get() == 'file', path.get().strip().strip('"'), ow.get()
-        if not tg: messagebox.showinfo('Restore', 'Tick at least one machine.', parent=win); return
-        if use_file and not fpath: messagebox.showinfo('Restore', 'Choose the backup file.', parent=win); return
-        if not busy.acquire(blocking=False): messagebox.showinfo('Restore', 'A sync is running - try again in a minute.', parent=win); return
-        st.set('Restoring ... please wait (progress is in the log under the tabs)'); go_b.config(state='disabled'); out = []
-
-        def work():
-            try:
-                ppl = backup_people(fpath if use_file else None)
-                if ids: ppl = [p for p in ppl if norm(p['id']) in ids]
-                out.append('\n'.join(run_restore(ppl, tg, over, os.path.basename(fpath) if use_file else 'this PC') if ppl else ['No matching employees found in the backup.']))
-            except Exception as e:
-                out.append(f'FAILED: {e}'); log(f'Restore FAILED: {e}')
-            finally: busy.release()
-
-        def wait():
-            try:
-                if not out: win.after(500, wait); return
-                st.set(out[0]); go_b.config(state='normal')
-            except tk.TclError: pass
-
-        threading.Thread(target=work, daemon=True).start(); wait()
-
-    go_b.config(command=go)
-
-
-bb = tk.Frame(b1, bg='white'); bb.pack(fill='x', pady=(8, 0))
-ttk.Button(bb, text='Backup now (scan all machines)', style='Primary.TButton', command=lambda: sync_now(False, True)).pack(side='left')
-ttk.Button(bb, text='Download backup (zip)', command=dl_zip).pack(side='left', padx=8); ttk.Button(bb, text='Download backup list (Excel)', command=dl_xlsx).pack(side='left')
-ttk.Button(bb, text='Restore from backup', command=open_restore).pack(side='left', padx=8)
-
-# ---- search the backup: find an employee, filter by the kind of data, transfer to a machine
-s1o, s1 = make_card(br, 'Search the backup  (find an employee, filter by data, transfer to a machine)'); s1o.pack(fill='x', padx=12, pady=6)
-qs, qf, qinfo, qtr, qow, qto = tk.StringVar(), tk.StringVar(value=BK_FILTERS[0]), tk.StringVar(), tk.StringVar(), tk.BooleanVar(value=False), tk.StringVar()
-sb = tk.Frame(s1, bg='white'); sb.pack(fill='x')
-lbl(sb, 'Search').pack(side='left'); se = ttk.Entry(sb, textvariable=qs, width=24); se.pack(side='left', padx=(6, 14))
-lbl(sb, 'Filter').pack(side='left'); ttk.Combobox(sb, textvariable=qf, values=BK_FILTERS, width=20, state='readonly').pack(side='left', padx=(6, 14))
-
-
-def show_backup(_e=None):
-    try: rows = query_backup(qs.get(), qf.get())
-    except Exception as e: qinfo.set(f'backup database: {e}'); return
-    bk.delete(*bk.get_children())
-    for r in rows[:3000]: bk.insert('', 'end', iid=str(r[0]), values=r)
-    qinfo.set(f'{len(rows)} employees' + ('  (first 3000 shown - the Excel file has all)' if len(rows) > 3000 else ''))
-
-
-def clear_backup():
-    qs.set(''); qf.set(BK_FILTERS[0]); show_backup()
-
-
-def dl_filtered():
-    p = save_as('Save list', f'Backup_search_{date.today():%Y-%m-%d}.xlsx', '.xlsx')
-    if p:
-        try: export_backup_xlsx(p, qs.get(), qf.get()); log(f'Backup list saved: {p}')
-        except Exception as e: messagebox.showerror('Backup', str(e))
-
-
-def transfer_choices():
-    on = [(r['name'].get().strip() or 'Machine', r['ip'].get().strip()) for r in mrows if r['on'].get() and r['ip'].get().strip()]
-    ch = {f'All ticked machines ({len(on)})': on} if on else {}
-    if enr.get().strip(): ch[f'Enroller ({enr.get().strip()}) - goes on to every machine'] = [('Enroller', enr.get().strip())]
-    for r in mrows:
-        if r['ip'].get().strip(): ch[f'{r["name"].get().strip() or "Machine"} ({r["ip"].get().strip()})'] = [(r['name'].get().strip() or 'Machine', r['ip'].get().strip())]
-    return ch
-
-
-def transfer_selected():
-    ids, tg = list(bk.selection()), transfer_choices().get(qto.get())
-    if not ids: messagebox.showinfo('Transfer', 'Select one or more employees in the list first (Ctrl / Shift for several).'); return
-    if not tg: messagebox.showinfo('Transfer', 'Choose the machine to transfer to.'); return
-    if not ask_password('Transfer from backup'): return
-    if not busy.acquire(blocking=False): messagebox.showinfo('Transfer', 'A sync is running - try again in a minute.'); return
-    qtr.set('Transferring ... please wait (progress is in the log under the tabs)'); over, out = qow.get(), []
-
-    def work():
-        try:
-            want = {norm(x) for x in ids}; ppl = [p for p in backup_people() if norm(p['id']) in want]
-            out.append('\n'.join(run_restore(ppl, tg, over, 'the search list') if ppl else ['Nothing to transfer: the selected employees are deleted or have a service end date before today.']))
-        except Exception as e:
-            out.append(f'FAILED: {e}'); log(f'Transfer FAILED: {e}')
-        finally: busy.release()
-
-    def wait():
-        if not out: root.after(500, wait); return
-        qtr.set(out[0])
-
-    threading.Thread(target=work, daemon=True).start(); wait()
-
-
-ttk.Button(sb, text='Search', style='Primary.TButton', command=show_backup).pack(side='left'); ttk.Button(sb, text='Clear', command=clear_backup).pack(side='left', padx=6)
-ttk.Button(sb, text='Download this list (Excel)', command=dl_filtered).pack(side='left', padx=6); tk.Label(sb, textvariable=qinfo, bg='white', fg=MUTED, font=('Segoe UI', 9)).pack(side='left', padx=8)
-se.bind('<Return>', show_backup)
-note(s1, 'Search: employee ID (several IDs separated by a comma), part of a name, or an RFID card number.  Filter: choose which data you want to see, e.g. only the employees that have a face, or only RFID card.').pack(anchor='w', pady=(4, 4))
-bw = tk.Frame(s1, bg='white'); bw.pack(fill='x')
-bcols = (('id', 'Employee ID', 100), ('name', 'Name', 200), ('card', 'RFID card', 130), ('fp', 'Fingerprints', 90), ('face', 'Face', 60), ('status', 'Status', 80), ('upd', 'Last updated', 150))
-bk = ttk.Treeview(bw, columns=[c[0] for c in bcols], show='headings', height=7, selectmode='extended')
-for k, t, w in bcols: bk.heading(k, text=t); bk.column(k, width=w, anchor='w')
-bsc = ttk.Scrollbar(bw, orient='vertical', command=bk.yview); bk.configure(yscrollcommand=bsc.set); bk.pack(side='left', fill='x', expand=True); bsc.pack(side='right', fill='y')
-trb = tk.Frame(s1, bg='white'); trb.pack(fill='x', pady=(8, 0))
-lbl(trb, 'Transfer the selected employees to', fg=INK).pack(side='left'); ttk.Combobox(trb, textvariable=qto, width=44, state='readonly', postcommand=lambda: qto_cb.config(values=list(transfer_choices()))).pack(side='left', padx=8)
-qto_cb = trb.winfo_children()[-1]
-tk.Checkbutton(trb, text='Overwrite if already on the machine', variable=qow, bg='white', activebackground='white', fg=MUTED, font=FN, bd=0, highlightthickness=0).pack(side='left', padx=8)
-ttk.Button(trb, text='Select all', command=lambda: bk.selection_set(bk.get_children())).pack(side='left', padx=(4, 0)); ttk.Button(trb, text='Transfer selected', style='Primary.TButton', command=transfer_selected).pack(side='left', padx=8)
-tk.Label(s1, textvariable=qtr, bg='white', fg=INK, font=FN, justify='left', wraplength=980).pack(anchor='w', pady=(4, 0))
 
 # ---- attendance punch logs: every punch of every machine
 p1o, p1 = make_card(br, 'Attendance punch logs  (every punch of every machine - also sent by e-mail as an Excel file)'); p1o.pack(fill='x', padx=12, pady=6)
@@ -2476,49 +1837,9 @@ pg_tree = ttk.Treeview(pgw, columns=[c[0] for c in pg_cols], show='headings', he
 for k, t, w in pg_cols: pg_tree.heading(k, text=t); pg_tree.column(k, width=w, anchor='w')
 pg_sc = ttk.Scrollbar(pgw, orient='vertical', command=pg_tree.yview); pg_tree.configure(yscrollcommand=pg_sc.set); pg_tree.pack(side='left', fill='x', expand=True); pg_sc.pack(side='right', fill='y')
 
-r1o, r1c = make_card(br, 'Activity and deletion reports'); r1o.pack(fill='both', expand=True, padx=12, pady=(6, 10))
-rf, rt, rtype, rinfo, rid = tk.StringVar(value=f'{date.today():%d-%m-%Y}'), tk.StringVar(value=f'{date.today():%d-%m-%Y}'), tk.StringVar(value='All'), tk.StringVar(), tk.StringVar()
-rbar = tk.Frame(r1c, bg='white'); rbar.pack(fill='x')
-lbl(rbar, 'From').pack(side='left'); ttk.Entry(rbar, textvariable=rf, width=12, justify='center').pack(side='left', padx=(6, 14))
-lbl(rbar, 'To').pack(side='left'); ttk.Entry(rbar, textvariable=rt, width=12, justify='center').pack(side='left', padx=(6, 14))
-lbl(rbar, 'Show').pack(side='left'); ttk.Combobox(rbar, textvariable=rtype, values=list(KIND_FILTER), width=11, state='readonly').pack(side='left', padx=(6, 14))
-lbl(rbar, 'Employee ID').pack(side='left'); ttk.Entry(rbar, textvariable=rid, width=12).pack(side='left', padx=(6, 14))
-
-
-def get_range():
-    try: return parse_day(rf.get()), parse_day(rt.get())
-    except ValueError as e: messagebox.showerror('Date', str(e)); return None
-
-
-def show_report():
-    rg = get_range()
-    if not rg: return
-    flush_events(); rows = query_events(rg[0], rg[1], KIND_FILTER[rtype.get()], rid.get()); tree.delete(*tree.get_children())
-    for r in rows[-2000:]: tree.insert('', 'end', values=(r[0], KIND_LABEL.get(r[1], r[1]), r[2], r[3], r[4], r[5]))
-    rinfo.set(f'{len(rows)} entries' + ('  (last 2000 shown - the Excel file has all)' if len(rows) > 2000 else ''))
-
-
-def dl_report():
-    rg = get_range()
-    if not rg: return
-    p = save_as('Save report', f'Activity_Report_{rg[0]:%Y-%m-%d}_{rg[1]:%Y-%m-%d}.xlsx', '.xlsx')
-    if p:
-        flush_events()
-        try: log(f'Report saved: {p} ({export_report(p, rg[0], rg[1], KIND_FILTER[rtype.get()], rid.get())} entries)')
-        except Exception as e: messagebox.showerror('Report', str(e))
-
-
-ttk.Button(rbar, text='Show', style='Primary.TButton', command=show_report).pack(side='left'); ttk.Button(rbar, text='Download report (Excel)', command=dl_report).pack(side='left', padx=8)
-lbl(rbar, '', font=('Segoe UI', 9)).pack(side='left'); tk.Label(rbar, textvariable=rinfo, bg='white', fg=MUTED, font=('Segoe UI', 9)).pack(side='left', padx=8)
-tw = tk.Frame(r1c, bg='white'); tw.pack(fill='both', expand=True, pady=(8, 0))
-cols = (('time', 'Time', 130), ('type', 'Type', 160), ('id', 'Employee ID', 90), ('name', 'Name', 170), ('machine', 'Machine', 110), ('detail', 'Details', 380))
-tree = ttk.Treeview(tw, columns=[c[0] for c in cols], show='headings', height=8)
-for k, t, w in cols: tree.heading(k, text=t); tree.column(k, width=w, anchor='w')
-tsc = ttk.Scrollbar(tw, orient='vertical', command=tree.yview); tree.configure(yscrollcommand=tsc.set); tree.pack(side='left', fill='both', expand=True); tsc.pack(side='right', fill='y')
-
 # ================================================================ Email tab
 e1o, e1 = make_card(bm, 'Automatic daily e-mail'); e1o.pack(fill='x', padx=12, pady=(10, 6))
-ttk.Checkbutton(e1, text='Send the daily activity report + backup files by e-mail automatically', variable=mail_on, style='Card.TCheckbutton').pack(anchor='w')
+ttk.Checkbutton(e1, text='Send the daily punch logs + report files by e-mail automatically', variable=mail_on, style='Card.TCheckbutton').pack(anchor='w')
 er = tk.Frame(e1, bg='white'); er.pack(fill='x', pady=(10, 4))
 lbl(er, 'Send to (e-mail address)', fg=INK, font=FB, width=24, anchor='w').pack(side='left'); ttk.Entry(er, textvariable=mail_to).pack(side='left', fill='x', expand=True)
 note(e1, 'Several addresses: separate them with a comma. Empty = the report is sent to the sender e-mail itself.').pack(anchor='w')
@@ -2533,11 +1854,32 @@ note(e2, 'Gmail: server smtp.gmail.com, port 587, and use an "App password" (Goo
 MAIL = {'status': 'Not sent yet', 'tried': 0.0}
 
 
+def daily_mail():
+    """Send the new punch logs + today's report files. Raises on any problem. Returns the number of punches sent."""
+    day = date.today(); tmp = tempfile.mkdtemp(); atts = []; body = f'Enroll Sync - daily report {day:%d %b %Y}\n'
+    pr = query_punches(after_id=int(cfg.get('mail_log_id') or 0))                  # every punch that was not e-mailed yet
+    if pr:
+        pp = os.path.join(tmp, f'Punch_Logs_{day:%Y-%m-%d}.xlsx'); export_punches(pp, pr)
+        body += f'\nPunch logs in the attached Excel file: {len(pr)} punches ({pr[0][1]} to {pr[-1][1]}).\n'
+        if os.path.getsize(pp) <= 20 * 1024 * 1024: atts.append((os.path.basename(pp), open(pp, 'rb').read()))
+        else: body += f'The punch log file is too big to attach: {pp}\n'
+    else: body += '\nNo new punch logs since the last e-mail.\n'
+    try:
+        for fn in sorted(os.listdir(rep_folder())):                                   # today's WH / LB files
+            if fn[:2] in ('WH', 'LB') and f'{day:%d %b %Y}' in fn:
+                fp = os.path.join(rep_folder(), fn)
+                if os.path.getsize(fp) <= 20 * 1024 * 1024: atts.append((fn, open(fp, 'rb').read()))
+    except OSError: pass
+    send_mail(f'Enroll Sync daily report {day:%d %b %Y}', body, atts)
+    if pr: cfg['mail_log_id'] = max(r[0] for r in pr); save_json(CFG_FILE, cfg)      # only after the e-mail really went out
+    return len(pr)
+
+
 def send_daily(auto=False):
     try:
         n = daily_mail()
         if auto: cfg['mail_last'] = date.today().isoformat(); save_json(CFG_FILE, cfg)          # only the scheduled e-mail counts as 'sent today'
-        MAIL['status'] = f'Last e-mail sent {datetime.now():%d %b %H:%M} ({n} activity entries)'; log(MAIL['status'])
+        MAIL['status'] = f'Last e-mail sent {datetime.now():%d %b %H:%M} ({n} punches)'; log(MAIL['status'])
     except Exception as e:
         MAIL['status'] = f'E-mail FAILED: {e}'; log(MAIL['status'])
 
@@ -2592,7 +1934,7 @@ lo_o.pack(side='bottom', fill='x', padx=12, pady=(0, 10), before=nb)
 
 def info_vals(ip):
     m = MINFO.get(ip) or {}
-    return ['-' if m.get(k) is None else f'{m[k]:,}' for k in ('users', 'fp', 'face', 'logs')]
+    return ['-' if m.get(k) is None else f'{m[k]:,}' for k in ('users', 'logs')]
 
 
 def conn_text(ip):
@@ -2609,9 +1951,7 @@ def poll():
     while not q.empty(): box.insert('end', q.get() + '\n'); box.see('end')
     if EDIT['on'] and time.time() > EDIT['until']: set_lock(True)
     tick[0] += 1
-    WATCH[:] = [enr.get().strip()] + [r['ip'].get().strip() for r in mrows]
-    t, c = conn_text(enr.get().strip()); enr_st.config(text=t, fg=c); enr_last.config(text=(MSTAT.get(enr.get().strip()) or {}).get('last', ''))
-    ev_ = info_vals(enr.get().strip()); enr_info.config(text=f'UserCount {ev_[0]}   |   Fp Count {ev_[1]}   |   Fc Count {ev_[2]}   |   Log Count {ev_[3]}' if enr.get().strip() in MINFO else '')
+    WATCH[:] = [r['ip'].get().strip() for r in mrows]
     for r in mrows:
         ip = r['ip'].get().strip(); t, c = conn_text(ip); r['st'].config(text=t, fg=c); r['last'].config(text=(MSTAT.get(ip) or {}).get('last', ''))
         for lb_, v_ in zip(r['cnt'], info_vals(ip)): lb_.config(text=v_)
@@ -2622,16 +1962,14 @@ def poll():
     sig = (LIST['time'], date.today(), LIST['result'])
     if sig != lv_sig[0]: lv_sig[0] = sig; show_leavers()
     mstat.set(MAIL['status'] + (f'   |   daily e-mail at {cfg["mail_time"]}' + (' - already sent today' if cfg.get('mail_last') == date.today().isoformat() else '') if cfg.get('mail_on') else '   |   automatic e-mail is off'))
-    if tick[0] % 20 == 1:
-        try: n, f, fc, cd, last = backup_stats(); bstat.set(f'{n} employees in the backup   |   {f} with fingerprints, {fc} with face, {cd} with RFID card   |   last update: {last}')
-        except Exception as e: bstat.set(f'backup database: {e}')
+    rep_timer_update()
     root.after(500, poll)
 
 
 root.protocol('WM_DELETE_WINDOW', lambda: (root.iconify(), log('The window cannot be closed - it was minimized. To exit use the Exit button (password).')))
 if ask_password('Enter the password to open the program', login=True):
     root.deiconify(); set_lock(True)
-    for _fn in (status_loop, mail_loop): threading.Thread(target=_fn, daemon=True).start()
+    for _fn in (status_loop, mail_loop, reports_loop): threading.Thread(target=_fn, daemon=True).start()
     load_cached_list()
     poll(); root.mainloop()
 else:
