@@ -2178,7 +2178,8 @@ def mix(c1, c2, t):
 def _ease(t): t = max(0.0, min(1.0, t)); return t * t * (3 - 2 * t)
 
 
-dstyle = ttk.Style(); dstyle.configure('Dash.Treeview', rowheight=27, font=('Segoe UI', 9), fieldbackground='white', background='white', bordercolor=LINE)
+dstyle = ttk.Style(); dstyle.configure('Dash.TButton', padding=(8, 2), font=('Segoe UI', 8, 'bold')); dstyle.configure('DashP.TButton', padding=(8, 2), font=('Segoe UI', 8, 'bold'), background=PRIMARY, foreground='white', bordercolor=PRIMARY, lightcolor=PRIMARY, darkcolor=PRIMARY); dstyle.map('DashP.TButton', background=[('pressed', '#0a3d91'), ('active', PRIMARY_D)])
+dstyle.configure('Dash.Treeview', rowheight=27, font=('Segoe UI', 9), fieldbackground='white', background='white', bordercolor=LINE)
 dstyle.configure('Dash.Treeview.Heading', font=('Segoe UI', 9, 'bold'), background='#f1f1f1', foreground=INK, relief='flat', padding=(6, 6))
 dstyle.map('Dash.Treeview', background=[('selected', '#dbe8fb')], foreground=[('selected', INK)])
 dash_sub = tk.StringVar(value='')
@@ -2190,16 +2191,16 @@ tk.Label(dh_l, text='Live Mail Dashboard', font=('Segoe UI', 14, 'bold'), fg=INK
 tk.Label(dh_l, textvariable=dash_sub, font=('Segoe UI', 9), fg=MUTED, bg=BG).pack(anchor='w')
 dh_r = tk.Frame(dh, bg=BG); dh_r.pack(side='right')
 dash_state = tk.Label(dh_r, text='\u25cf  Starting ...', font=('Segoe UI', 10, 'bold'), fg=MUTED, bg=BG); dash_state.pack(side='right', padx=(14, 0))
-ttk.Button(dh_r, text='Refresh now', style='Primary.TButton', command=lambda: dash_refresh()).pack(side='right')
+ttk.Button(dh_r, text='Refresh now', style='DashP.TButton', command=lambda: dash_refresh()).pack(side='right')
 ttk.Checkbutton(dh_r, text='Live', variable=dash_on, style='Card.TCheckbutton', command=lambda: DASH.__setitem__('live', dash_on.get())).pack(side='right', padx=(0, 10))
-ttk.Button(dh_r, text='Login', style='Primary.TButton', command=lambda: open_login()).pack(side='right', padx=(0, 18))
+ttk.Button(dh_r, text='Login', style='DashP.TButton', command=lambda: open_login()).pack(side='right', padx=(0, 18))
 
 # ---- settings strip
 dc = tk.Frame(tab_dash, bg=BG); dc.pack(fill='x', padx=12, pady=(2, 4))
 for _t, _v, _w in (('Mailbox', dash_box, 30), ('Refresh every (sec)', dash_sec, 6), ('Look back (days)', dash_days, 5)):
     tk.Label(dc, text=_t, font=FN, fg=MUTED, bg=BG).pack(side='left', padx=(0, 6)); ttk.Entry(dc, textvariable=_v, width=_w, justify='center' if _w < 10 else 'left').pack(side='left', padx=(0, 16))
-ttk.Button(dc, text='Save', command=lambda: save()).pack(side='left')
-ttk.Button(dc, text='Test effect', command=lambda: dash_test_fx()).pack(side='right')
+ttk.Button(dc, style='Dash.TButton', text='Save', command=lambda: save()).pack(side='left')
+ttk.Button(dc, style='Dash.TButton', text='Test effect', command=lambda: dash_test_fx()).pack(side='right')
 
 # ---- body: left = Unread Mails, right = 3 module boxes + Email Replies box
 dbody = tk.Frame(tab_dash, bg=BG); dbody.pack(fill='both', expand=True, padx=12, pady=(4, 10))
@@ -2212,37 +2213,30 @@ tk.Label(dlh, text='Unread Mails', font=('Segoe UI', 13, 'bold'), fg=INK, bg='#f
 unread_badge = tk.Label(dlh, text='0', font=('Segoe UI', 11, 'bold'), fg='white', bg=PRIMARY, padx=14, pady=2); unread_badge.pack(side='right', padx=14)
 tk.Frame(dleft, bg=INK, height=2).pack(fill='x')
 dbar = tk.Frame(dleft, bg='white'); dbar.pack(fill='x', padx=6, pady=(8, 0))                    # one button per box: tick the mails, then press the box they should go into
-for _i, (_k, _t) in enumerate((('leave', 'Simple\nLeaves'), ('cpl', 'CPL\nPosting'), ('delete', 'Leave\nDeletion'), ('roster', 'Roster\nUpdating'), ('reply', 'Email\nReplies'))):
+for _i, (_k, _t) in enumerate((('leave', 'Leaves'), ('cpl', 'CPL'), ('delete', 'Deletion'), ('roster', 'Roster'), ('reply', 'Replies'))):
     dbar.columnconfigure(_i, weight=1, uniform='bx')
-    tk.Button(dbar, text=_t, font=('Segoe UI', 8, 'bold'), fg='white', bg=MODS[_k]['color'], activebackground=mix(MODS[_k]['color'], '#000000', 0.2), activeforeground='white',
-              relief='flat', bd=0, pady=4, cursor='hand2', command=lambda k=_k: bx_click(k)).grid(row=0, column=_i, sticky='ew', padx=2)
+    tk.Button(dbar, text=_t, font=('Segoe UI', 7, 'bold'), fg='white', bg=MODS[_k]['color'], activebackground=mix(MODS[_k]['color'], '#000000', 0.2), activeforeground='white',
+              relief='flat', bd=0, pady=1, cursor='hand2', command=lambda k=_k: bx_click(k)).grid(row=0, column=_i, sticky='ew', padx=2)
 dwrap = tk.Frame(dleft, bg='white'); dwrap.pack(fill='both', expand=True, padx=6, pady=(6, 0))
-unread_tv = ttk.Treeview(dwrap, columns=('chk', 'time', 'from', 'subj', 'att', 'state'), show='headings', style='Dash.Treeview')
-for _k, _t, _w, _st in (('chk', '', 30, False), ('time', 'Received', 72, False), ('from', 'From', 96, False), ('subj', 'Subject', 120, True), ('att', 'Att', 30, False), ('state', 'Status', 92, False)): unread_tv.heading(_k, text=_t); unread_tv.column(_k, width=_w, anchor='center' if _k == 'chk' else 'w', stretch=_st)
+unread_tv = ttk.Treeview(dwrap, columns=('time', 'from', 'subj', 'att', 'state'), show='headings', style='Dash.Treeview', selectmode='extended')
+for _k, _t, _w, _st in (('time', 'Received', 72, False), ('from', 'From', 96, False), ('subj', 'Subject', 120, True), ('att', 'Att', 30, False), ('state', 'Status', 92, False)): unread_tv.heading(_k, text=_t); unread_tv.column(_k, width=_w, anchor='w', stretch=_st)
 _sc = ttk.Scrollbar(dwrap, orient='vertical', command=unread_tv.yview); unread_tv.configure(yscrollcommand=_sc.set); _sc.pack(side='right', fill='y'); unread_tv.pack(side='left', fill='both', expand=True)
 unread_tv.tag_configure('odd', background='#f8f9fb'); unread_tv.tag_configure('new', background='#e3f4e6')
 DASH.setdefault('chk', set()); DASH.setdefault('mstate', {})                                         # ticked mails / what happened to each mail (box + Processing | Completed | ...)
-CHK_ON, CHK_OFF = '\u2611', '\u2610'
+
+def sel_click(ev):
+    """Click on a mail = select it (click again = unselect). Several mails can be selected one after the other."""
+    if unread_tv.identify_region(ev.x, ev.y) != 'cell': return
+    iid = unread_tv.identify_row(ev.y)
+    if iid: unread_tv.selection_toggle(iid)
+    return 'break'
 
 
-def chk_toggle(iid):
-    DASH['chk'] ^= {iid}; unread_tv.set(iid, 'chk', CHK_ON if iid in DASH['chk'] else CHK_OFF)
+def sel_all(ev=None):
+    unread_tv.selection_set(unread_tv.get_children()); return 'break'
 
 
-def chk_click(ev):
-    if unread_tv.identify_region(ev.x, ev.y) == 'cell' and unread_tv.identify_column(ev.x) == '#1':
-        iid = unread_tv.identify_row(ev.y)
-        if iid: chk_toggle(iid)
-        return 'break'
-
-
-def chk_all():
-    ids = list(unread_tv.get_children()); on = bool(ids) and not all(i in DASH['chk'] for i in ids)
-    for i in ids: (DASH['chk'].add if on else DASH['chk'].discard)(i); unread_tv.set(i, 'chk', CHK_ON if on else CHK_OFF)
-    unread_tv.heading('chk', text=CHK_ON if on else CHK_OFF)
-
-
-unread_tv.bind('<Button-1>', chk_click); unread_tv.heading('chk', text=CHK_OFF, command=chk_all)
+unread_tv.bind('<Button-1>', sel_click); unread_tv.bind('<Control-a>', sel_all); unread_tv.bind('<Control-A>', sel_all)
 unread_foot = tk.Label(dleft, text='', font=('Segoe UI', 8), fg=MUTED, bg='white', anchor='w'); unread_foot.pack(fill='x', padx=12, pady=(4, 8))
 
 CV = tk.Canvas(dbody, bg=BG, highlightthickness=0); CV.grid(row=0, column=1, sticky='nsew', padx=(14, 0))
@@ -2252,7 +2246,7 @@ G = {'box': {}, 'counts': {k: 0 for k in MODS}, 'status': {k: 'Idle' for k in MO
 def dash_layout(w, h):
     """Three rows: Simple Leaves + CPL  /  Leave Deletion + Roster Updating  /  Email Replies in the middle at the bottom."""
     low = h < 470                                                                          # low window: Email Replies moves between the two rows, so nothing overlaps
-    bw = max(130, min(w * 0.28, 205, (h - 70) / 1.8 if low else (h - 84) / 2.7)); bh = bw * 0.60; lid = bw * 0.30
+    bw = max(100, min(w * 0.22, 150, (h - 70) / 1.8 if low else (h - 84) / 2.7)); bh = bw * 0.56; lid = bw * 0.26
     top1 = lid + 34; top3 = h - bh - 24; top2 = top3 if low else (top1 + top3) / 2
     cl = lambda x: max(bw / 2 + 8, min(w - bw / 2 - 8, x))
     left, right, centre = cl(w * 0.18), cl(w * (0.82 if low else 0.77)), cl(w * (0.50 if low else 0.48))
@@ -2281,7 +2275,7 @@ def _draw_box(k, theta, envs, glow, ring, tag):
     if glow > 0: CV.create_rectangle(x0 - 5 - 5 * glow, y0 - 5 - 5 * glow, x1 + 5 + 5 * glow, y1 + 5 + 5 * glow, outline=mix(col, '#ffffff', 1 - glow), width=3, tags=tag)                    # soft light ring
     CV.create_rectangle(x0, y0, x1, y1, fill=mix(col, '#ffffff', 0.90), outline=col, width=3, tags=tag)                                                                                       # front of the box
     CV.create_rectangle(x0 + 16, y0 + 9, x1 - 16, y0 + 15, fill=mix(col, '#000000', 0.30), outline='', tags=tag)                                                                              # mail slot
-    nf, tf = max(16, int(b['h'] * 0.21)), max(8, min(10, int(b['w'] * 0.05)))
+    nf, tf = max(16, int(b['h'] * 0.21)), max(7, min(9, int(b['w'] * 0.05)))
     CV.create_text(b['cx'], y0 + b['h'] * 0.50, text=MODS[k]['title'], fill=INK, font=('Segoe UI', tf + 2, 'bold'), justify='center', tags=tag)
     CV.create_text(b['cx'], y0 + b['h'] * 0.88, text=G['status'][k] if G['status'][k] != 'Idle' or k == 'reply' else f"last {G['days']} days", fill=MUTED, font=('Segoe UI', 8), tags=tag)
     bd = G['badge'].get(k)                                                         # status ABOVE the box: Processing ... / Completed / Failed
@@ -2463,14 +2457,17 @@ def dash_loop():
         DASH['wake'].wait(max(15, int(cfg.get('dash_sec') or 60)))
 
 
+def rows_ids(rows): return [r['id'] for r in rows]
+
+
 def dash_fill_unread(rows):
-    y = unread_tv.yview()[0]
+    y = unread_tv.yview()[0]; keep = set(unread_tv.selection())
     unread_tv.delete(*unread_tv.get_children())
-    DASH['rows'] = {r['id']: r for r in rows}; DASH['chk'] &= set(DASH['rows'])
+    DASH['rows'] = {r['id']: r for r in rows}
     for i, r in enumerate(rows):
-        unread_tv.insert('', 'end', iid=r['id'], values=[CHK_ON if r['id'] in DASH['chk'] else CHK_OFF, r['time'], r['from'], r['subj'], r['att'], bx_state_text(r['id'])],
+        unread_tv.insert('', 'end', iid=r['id'], values=[r['time'], r['from'], r['subj'], r['att'], bx_state_text(r['id'])],
                          tags=(['odd'] if i % 2 else []) + (['new'] if r['id'] in DASH['new'] else []))
-    unread_tv.yview_moveto(y); unread_badge.config(text=str(len(rows)))
+    unread_tv.selection_set([i for i in rows_ids(rows) if i in keep]); unread_tv.yview_moveto(y); unread_badge.config(text=str(len(rows)))
 
 
 def dash_drain():
@@ -2638,7 +2635,7 @@ def lu_post(rows, url=None, manual=True):
     return (False if any(w in low for w in _LU_BAD) else True if any(w in low for w in _LU_GOOD) else None), msg
 
 
-def lu_read_mail(entry_id):
+def lu_read_mail(entry_id, body=False):
     """Outlook (COM, own thread): subject + the Excel / CSV attachments of one mail -> (subject, [(file name, bytes)]). Nothing in the mailbox is changed."""
     import pythoncom
     from win32com.client import Dispatch
@@ -2650,7 +2647,15 @@ def lu_read_mail(entry_id):
             if nm.lower().endswith(XL_EXT):
                 p = os.path.join(tmp, f'{i}_{re.sub(r"[^A-Za-z0-9._ -]", "_", nm)}'); a.SaveAsFile(p)
                 with open(p, 'rb') as f: files.append((nm, f.read()))
-        return str(m.Subject or ''), files
+        if not body: return str(m.Subject or ''), files
+        try: text = str(m.Body or '')
+        except Exception: text = ''
+        if not text.strip():
+            try: text = re.sub(r'<[^>]+>', ' ', htmllib.unescape(re.sub(r'(?is)<(script|style).*?</\1>|<br\s*/?>|</p>|</div>|</tr>', '\n', str(m.HTMLBody or ''))))
+            except Exception: text = ''
+        try: recv = m.ReceivedTime.date() if hasattr(m.ReceivedTime, 'date') else None
+        except Exception: recv = None
+        return str(m.Subject or ''), files, text, recv
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
         try: pythoncom.CoUninitialize()
@@ -2747,7 +2752,7 @@ def lu_post_selected():
 
 
 ttk.Checkbutton(dc, text='Auto-post to LeaveUplift', variable=lu_auto_v, style='Card.TCheckbutton', command=lu_auto_changed).pack(side='left', padx=(16, 0))
-ttk.Button(dc, text='Post selected mail \u2192 LeaveUplift', command=lu_post_selected).pack(side='left', padx=(10, 0))
+ttk.Button(dc, style='Dash.TButton', text='Post selected mail \u2192 LeaveUplift', command=lu_post_selected).pack(side='left', padx=(10, 0))
 
 
 # ================================================================ Leave Deletion backend: MULeavesDel.aspx (hrms1.mydecibel.com)
@@ -2856,14 +2861,64 @@ def ld_items(rows):
     return out
 
 
+LD_ID_RE = re.compile(r'(?:emp(?:loyee)?\s*(?:id|code|no\.?|#)?|e\.?\s*id|id|code)\s*[:#=\-]?\s*(\d{4,8})', re.I)
+LD_DATE_RES = (re.compile(r'\b(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})\b'), re.compile(r'\b(\d{1,2})[/.-](\d{1,2})[/.-](\d{4}|\d{2})\b'),
+               re.compile(r'\b(\d{1,2})(?:st|nd|rd|th)?[\s-]+([A-Za-z]{3,9})[\s,.-]+(\d{4})\b'), re.compile(r'\b([A-Za-z]{3,9})\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4})\b'))
+
+
+def ld_dates(t):
+    """All dates written in a text -> [date]. 11/29/2026 (month first) and 29/11/2026 (day first) are both understood; 05/11/2026 is read day first."""
+    out = []
+    def add(y, m, d):
+        try: out.append((date(int(y), int(m), int(d))))
+        except ValueError: pass
+    for m in LD_DATE_RES[0].finditer(t): add(m[1], m[2], m[3])
+    for m in LD_DATE_RES[1].finditer(t):
+        a, b, y = int(m[1]), int(m[2]), int(m[3]); y += 2000 if y < 100 else 0
+        if b > 12 >= a: add(y, a, b)                  # 11/29/2026 -> month first
+        else: add(y, b, a)                            # 29/11/2026, 05/11/2026 -> day first
+    for m in LD_DATE_RES[2].finditer(t):
+        d = parse_date(f'{m[1]} {m[2][:3]} {m[3]}')
+        if d: out.append(d)
+    for m in LD_DATE_RES[3].finditer(t):
+        d = parse_date(f'{m[2]} {m[1][:3]} {m[3]}')
+        if d: out.append(d)
+    return out
+
+
+def ld_rows_from_text(subj, text, recv=None):
+    """A Leave Deletion mail WITHOUT Excel: Employee ID(s) + date(s) are read from the mail text (top part only, the quoted older mails and the signature are cut off)
+    -> ([rows in the 11 LeaveUplift columns], [problems])."""
+    top = re.split(r'(?im)^\s*(?:-{2,}\s*original message|from\s*:|sent\s*:|on .{5,60} wrote\s*:|thanks\s*(?:&|and)?\s*regards|regards|best regards|thank you|\bthanks\b)', text or '', maxsplit=1)[0]
+    blob = (subj or '') + '\n' + top; lines = [ln for ln in blob.splitlines() if ln.strip()]
+    ids = []
+    for ln in lines:
+        for m in LD_ID_RE.finditer(ln):
+            if m[1] not in [i for i, _ in ids]: ids.append((m[1], ln))
+    if not ids:                                                                  # no "ID:" word -> any 5-7 digit number of the text
+        for m in re.finditer(r'(?<![\d/.-])(\d{5,7})(?![\d/.-])', blob):
+            if m[1] not in [i for i, _ in ids]: ids.append((m[1], ''))
+    if not ids: return [], ['no Employee ID found in the mail text']
+    problems, glob = [], ld_dates(top) or ld_dates(blob)
+    if not glob and recv: glob = [recv]; problems.append(f'no date in the mail - the mail date {recv:%d-%b-%Y} was used')
+    if not glob: return [], ['no date found in the mail text']
+    fmt, uid, out = cfg.get('lu_date_fmt') or '%d-%b-%Y', (cfg.get('lu_userid') or cfg.get('dc_user') or '').strip(), []
+    for eid, ln in ids:
+        ds = ld_dates(ln) or glob; d1, d2 = min(ds), max(ds)
+        out.append(['', eid, '', d1.strftime(fmt), d2.strftime(fmt), str((d2 - d1).days + 1), '', '', '', '', uid])
+    return out, problems
+
+
 def ld_job(job):
     """Thread: read the mail, build the searches, run them (read only), hand the result to the window."""
     try:
-        subj, files = lu_read_mail(job['id']); rows, problems = [], []
-        if not files: problems.append('no Excel / CSV attachment in this mail')
-        for name, raw in files:
+        subj, files, text, recv = lu_read_mail(job['id'], body=True); rows, problems = [], []
+        for name, raw in files:                                                                   # Excel / CSV is optional
             try: r, p = lu_rows_from_sheet(raw, 'delete'); rows += r; problems += [f'{name}: {x}' for x in p]
             except Exception as e: problems.append(f'{name}: {e}')
+        if not rows:                                                                              # no (usable) attachment -> the whole mail text is read
+            r, p = ld_rows_from_text(subj, text, recv); rows += r; problems += p
+            if r: log(f'Leave Deletion: "{subj}" has no usable Excel / CSV - ID / date read from the mail text: ' + ', '.join(f'{x[1]} {x[3]}' for x in r))
         res = []
         if rows:
             with LD_LOCK: res = ld_run(ld_items(rows), manual=job.get('manual', False))
@@ -2910,8 +2965,8 @@ def ld_manual():
     threading.Thread(target=work, daemon=True).start(); log(f'Leave Deletion: looking up {emp.strip()} ...')
 
 
-ttk.Button(dc, text='Deletion: look up Emp ID', command=ld_manual).pack(side='left', padx=(10, 0))
-ttk.Button(dc, text='Deletion: check selected mail', command=ld_check_selected).pack(side='left', padx=(10, 0))
+ttk.Button(dc, style='Dash.TButton', text='Deletion: look up Emp ID', command=ld_manual).pack(side='left', padx=(10, 0))
+ttk.Button(dc, style='Dash.TButton', text='Deletion: check selected mail', command=ld_check_selected).pack(side='left', padx=(10, 0))
 
 
 # ================================================================ Email tab
@@ -3268,14 +3323,14 @@ def dash_put(k):
 
 
 def bx_pick():
-    ids = [i for i in unread_tv.get_children() if i in DASH['chk']] or list(unread_tv.selection())        # ticked mails (or the highlighted one)
+    ids = [i for i in unread_tv.get_children() if i in set(unread_tv.selection())]                       # selected mails (click on a mail)
     return [DASH['rows'][i] for i in ids if i in DASH.get('rows', {})]
 
 
 def bx_click(k):
     picked = bx_pick()
     if not picked:
-        messagebox.showinfo('Mail select karein', 'Pehle Unread Mails mein mail ke saamne checkbox tick karein, phir us box ka button dabayein.'); return
+        messagebox.showinfo('Mail select karein', 'Pehle Unread Mails mein mail par click karke select karein, phir us box ka button dabayein.'); return
     if k == 'reply': rp_start(picked); return
     n = 0
     for r in picked:
