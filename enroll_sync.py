@@ -2457,6 +2457,8 @@ def dash_drain():
     for k in ('leave', 'cpl'):                                                      # new unread Leave / CPL mail -> LeaveUplift (preview + Yes, or straight away with Auto-post)
         for r in res[k]:
             if r['id'] in DASH['new'] and r.get('unread'): lu_enqueue(k, r)
+    for r in res['delete']:                                                         # new unread Leave Deletion mail -> the leaves are looked up on MULeavesDel (read only)
+        if r['id'] in DASH['new'] and r.get('unread'): ld_enqueue(r)
     dash_sub.set(f'{res["folder"]}   |   modules are detected from the mail subject / attachment names')
     DASH['status'] = ('\u25cf  LIVE  ' + f'{res["time"]:%H:%M:%S}', GREEN)
 
@@ -2506,7 +2508,7 @@ def lu_rows_from_sheet(raw, kind):
                 for j, t in enumerate(h):
                     if t in names: col.setdefault(key, j); break
             if 'EmployeeId' not in col or 'FromDate' not in col: continue
-            if kind == 'leave' and 'LeaveType' not in col: continue
+            if kind == 'leave' and 'LeaveType' not in col: continue                                    # 'cpl' / 'delete' mails may have no Leave Type column
             out, bad, fmt = [], [], cfg.get('lu_date_fmt') or '%d-%b-%Y'
             uid = (cfg.get('lu_userid') or cfg.get('dc_user') or '').strip()
             for n, r in enumerate(sheet[i + 1:], i + 2):
@@ -2522,7 +2524,7 @@ def lu_rows_from_sheet(raw, kind):
                     if d2 < d1: raise ValueError('To date is before From date')
                     lt = (cfg.get('lu_cpl_type') or 'CPL') if kind == 'cpl' else lu_cell(rv('LeaveType'))
                     lt = (cfg.get('lu_type_map') or {}).get(lt.lower(), lt)
-                    if not lt: raise ValueError('Leave type is empty')
+                    if not lt and kind != 'delete': raise ValueError('Leave type is empty')
                     out.append([lu_cell(rv('EmployeeIndex')), eid, lt, d1.strftime(fmt), d2.strftime(fmt), lu_cell(rv('TotalDays')) or str((d2 - d1).days + 1),
                                 lu_cell(rv('Remarks')), lu_cell(rv('Address')), lu_cell(rv('ContactNo')), lu_cell(rv('ContactPerson')), uid])
                 except ValueError as e: bad.append(f'row {n}: {e}')
@@ -2707,6 +2709,169 @@ ttk.Checkbutton(dc, text='Auto-post to LeaveUplift', variable=lu_auto_v, style='
 ttk.Button(dc, text='Post selected mail \u2192 LeaveUplift', command=lu_post_selected).pack(side='left', padx=(10, 0))
 
 
+# ================================================================ Leave Deletion backend: MULeavesDel.aspx (hrms1.mydecibel.com)
+# Flow of the page: Company Name -> Search Option (Employee ID) + Keyword + Search -> Employee -> Leave Type + Leave Search Date (month) -> Get -> list of leaves.
+# This version goes up to "Get" and READS the list of leaves (nothing is deleted). The Delete click is added after the list page was seen.
+LD_URL = 'https://hrms1.mydecibel.com/TMS/MULeavesDel.aspx'
+LD_UI, LD_LOCK = queue.Queue(), threading.Lock()
+
+
+def dc_enter(ses, url):
+    """Open `url` with the Decibel login (same steps as the other modules). Raises LoginFailed if the login is refused."""
+    has_login = lambda: _dc_has_login(ses.page, ses.url)
+    ses.go(url)
+    if has_login():
+        ses.login_on(1); ses.go(url)
+        if has_login():
+            ses.go(cfg.get('login_url') or LOGIN_URL)
+            if has_login(): ses.login_on(1)
+            ses.go(url)
+    if has_login():
+        LIST['refused'] = (ses.user, ses.pw); raise LoginFailed('Decibel login failed - check the User ID / password')
+
+
+def ld_form(ses): return next((f for f in _dc_forms(ses.page) if _dc_name(f, 'ddl_Client') or _dc_name(f, 'wc_ddl_Employee')), None)
+
+
+def ld_lookup(ses, emp_id, leave_type, month, url=None):
+    """One search on the Leave Deletion page -> (rows of the leaves grid incl. its header row, note). Nothing is changed in Decibel."""
+    url = url or LD_URL
+
+    def dump(why):
+        try:
+            with open(os.path.join(APP, 'last_leavedel.html'), 'w', encoding='utf-8') as f: f.write(f'<!-- {why} -->\n{ses.page}')
+        except OSError: pass
+
+    dc_enter(ses, url); st = {'f': ld_form(ses)}
+    if st['f'] is None: dump('form not found'); raise ValueError('Leave Deletion page not recognised - saved as last_leavedel.html in the EnrollSync settings folder')
+
+    def step(over=None, button=None, event=None):
+        f = st['f']; data = _dc_payload(f, over, button)
+        if event: data = _dc_with_event(data, [('__EVENTTARGET', event), ('__EVENTARGUMENT', '')])
+        ses.go(urllib.parse.urljoin(ses.url, f['action']), data); st['f'] = ld_form(ses)
+        if st['f'] is None: dump('form lost'); raise ValueError('the page changed unexpectedly - saved as last_leavedel.html')
+
+    f = st['f']                                                                                          # 1) Company Name
+    sel = next((e for e in f['els'] if e['t'] == 'select' and (e.get('n') or '').endswith('ddl_Client')), None)
+    cv, on = next(((v, s) for v, tx, s in (sel['opts'] if sel else []) if CLIENT_RE.search(' '.join(tx.lower().split()))), (None, False))
+    if cv is None: dump('client not in the list'); raise ValueError('company "Service Tyres Private Limited" not in the Company Name list')
+    if not on: step({sel['n']: cv}, event=sel['n'])
+    f = st['f']                                                                                          # 2) Search Option = Employee ID, Keyword = ID, Search
+    so, sv = _dc_option(f, 'ddl_SearchOptions', text='employee id'); tb, btn = _dc_name(f, 'tb_SearchUser'), _dc_name(f, 'btn_Search')
+    if not (so and sv is not None and tb and btn): dump('search controls not found'); raise ValueError('Search Option / Keyword / Search button not found on the page')
+    step({so: sv, tb: str(emp_id)}, button=btn)
+    f = st['f']; en = _dc_name(f, 'wc_ddl_Employee')                                                    # 3) Employee list -> the found employee
+    sel = next((e for e in f['els'] if en and e.get('n') == en), None)
+    cands = [v for v, tx, _ in (sel['opts'] if sel else []) if v not in ('', '0')]
+    if not cands: return [], f'employee {emp_id} was not found by the search'
+    if len(cands) > 1: raise ValueError(f'the search for {emp_id} found {len(cands)} employees - not sure which one')
+    step({en: cands[0]}, event=en)
+    f = st['f']; known = ('ddl_Client', 'ddl_SearchOptions', 'wc_ddl_Employee'); over = {}                # 4) Leave Type + Leave Search Date (month) + Get
+    lt = next((e for e in f['els'] if e['t'] == 'select' and e.get('n') and not e['n'].endswith(known)), None)
+    want = lu_norm(leave_type)
+    if lt is not None and want:
+        texts = [(v, lu_norm(tx)) for v, tx, _ in lt['opts']]
+        pick = (next((v for v, t in texts if t == want), None) or next((v for v, t in texts if t.startswith(want)), None) or next((v for v, t in texts if want in t), None))
+        if pick is None: return [], f'leave type "{leave_type}" is not in the Leave Type list'
+        over[lt['n']] = pick
+    dt = next((e for e in f['els'] if e['t'] == 'text' and e.get('n') and not e['n'].endswith('tb_SearchUser')), None)
+    get = next((e for e in f['els'] if e['t'] in ('submit', 'button') and e.get('n') and (e.get('v') or e.get('x') or '').strip().lower() == 'get'), None)
+    if dt is None or get is None: dump('Leave Search Date / Get not found'); raise ValueError('Leave Search Date box or Get button not found - saved as last_leavedel.html')
+    over[dt['n']] = month.strftime('%B, %Y')
+    step(over, button=get['n']); dump(f'search {emp_id} {leave_type} {month:%B %Y}')
+    alerts = ' | '.join(htmllib.unescape(m[1]).strip() for m in re.findall(r"alert\(\s*(['\"])(.*?)\1\s*\)", ses.page, re.S))
+    m = re.search(r'<table\b[^>]*id="gv_Deletions".*?</table>', ses.page, re.S | re.I)
+    if not m: return [], 'no leaves list on the page after Get' + (f' ({alerts})' if alerts else '')
+    h = _Html(); h.feed(m.group(0)); rows = [r for r in h.rows if any(r)]
+    return rows, alerts
+
+
+def ld_run(items, manual=True):
+    """items = [(employee ID, leave type or '', first day of a month)] -> [((emp, type, month), rows, note)] with ONE login for all of them."""
+    who = (cfg.get('dc_user', ''), cfg.get('dc_pass', ''))
+    if not all(who): raise ValueError('enter the Decibel User ID and Password in the Login window')
+    if not manual and LIST.get('refused') == who: raise LoginFailed('this Decibel login was refused earlier - correct it in the Login window')
+    ses = DcSession(*who); ses.timeout = 180; out = []
+    for emp, lt, mo in items:
+        try: rows, note = ld_lookup(ses, emp, lt, mo)
+        except LoginFailed: raise
+        except Exception as e: rows, note = [], f'failed: {e}'
+        out.append(((emp, lt, mo), rows, note))
+    return out
+
+
+def ld_items(rows):
+    """Rows of the mail (11 LeaveUplift columns) -> unique searches (employee, type, month) for every month a leave touches."""
+    seen, out = set(), []
+    for r in rows:
+        d1, d2 = parse_date(r[3]), parse_date(r[4])
+        if d1 is None or d2 is None: continue
+        mo = date(d1.year, d1.month, 1)
+        for _ in range(4):
+            if mo > d2: break
+            k = (r[1], r[2], mo)
+            if k not in seen: seen.add(k); out.append(k)
+            mo = date(mo.year + (mo.month == 12), mo.month % 12 + 1, 1)
+    return out
+
+
+def ld_job(job):
+    """Thread: read the mail, build the searches, run them (read only), hand the result to the window."""
+    try:
+        subj, files = lu_read_mail(job['id']); rows, problems = [], []
+        if not files: problems.append('no Excel / CSV attachment in this mail')
+        for name, raw in files:
+            try: r, p = lu_rows_from_sheet(raw, 'delete'); rows += r; problems += [f'{name}: {x}' for x in p]
+            except Exception as e: problems.append(f'{name}: {e}')
+        res = []
+        if rows:
+            with LD_LOCK: res = ld_run(ld_items(rows), manual=job.get('manual', False))
+        LD_UI.put((job, subj, res, problems))
+    except Exception as e: log(f'Leave Deletion: {e}'); LD_UI.put((job, '', [], [str(e)]))
+
+
+def ld_enqueue(r, manual=False): threading.Thread(target=ld_job, args=({'id': r['id'], 'manual': manual},), daemon=True).start()
+
+
+def ld_text(res, problems):
+    t = ''
+    for (emp, lt, mo), rows, note in res:
+        body = rows[1:] if len(rows) > 1 else []
+        t += f'{emp}  {lt or "(any type)"}  {mo:%b %Y}:  ' + (f'{len(body)} leave row(s) found' if body else 'nothing found') + (f'  [{note}]' if note else '') + '\n'
+        t += ''.join('      ' + ' | '.join(c for c in r if c) + '\n' for r in body[:6])
+    if problems: t += '\nSkipped: ' + '; '.join(problems[:5]) + '\n'
+    return t or 'nothing to look up\n'
+
+
+def ld_poll():
+    try: job, subj, res, problems = LD_UI.get_nowait()
+    except queue.Empty: return
+    t = ld_text(res, problems); log(f'Leave Deletion lookup for "{subj}":\n' + t.rstrip())
+    if res or job.get('manual'): messagebox.showinfo('Leave Deletion Module', f'Mail: {subj}\n\n{t}\nNothing was deleted - this step only looks the leaves up.')
+
+
+def ld_check_selected():
+    sel = unread_tv.selection()
+    if not sel or sel[0] not in DASH.get('rows', {}): messagebox.showinfo('Leave Deletion', 'Click one mail in the Unread Mails list first.'); return
+    ld_enqueue(DASH['rows'][sel[0]], manual=True); log('Leave Deletion: reading the selected mail ...')
+
+
+def ld_manual():
+    from tkinter import simpledialog
+    emp = simpledialog.askstring('Leave Deletion lookup', 'Employee ID to look up (this month, any leave type):', parent=root)
+    if not emp or not emp.strip(): return
+    def work():
+        try:
+            with LD_LOCK: res = ld_run([(emp.strip(), '', date.today().replace(day=1))], manual=True)
+            LD_UI.put(({'manual': True}, f'manual lookup {emp.strip()}', res, []))
+        except Exception as e: LD_UI.put(({'manual': True}, 'manual lookup', [], [str(e)]))
+    threading.Thread(target=work, daemon=True).start(); log(f'Leave Deletion: looking up {emp.strip()} ...')
+
+
+ttk.Button(dc, text='Deletion: look up Emp ID', command=ld_manual).pack(side='left', padx=(10, 0))
+ttk.Button(dc, text='Deletion: check selected mail', command=ld_check_selected).pack(side='left', padx=(10, 0))
+
+
 # ================================================================ Email tab
 e1o, e1 = make_card(bm, 'Automatic daily e-mail'); e1o.pack(fill='x', padx=12, pady=(10, 6))
 ttk.Checkbutton(e1, text='Send the daily punch logs + report files by e-mail automatically', variable=mail_on, style='Card.TCheckbutton').pack(anchor='w')
@@ -2877,7 +3042,7 @@ def poll():
         for lb_, v_ in zip(r['cnt'], info_vals(ip)): lb_.config(text=v_)
     run = bool(auto_t[0] and auto_t[0].is_alive() and not STOP.is_set())
     pill.config(text='\u25cf  RUNNING' if run else '\u25cf  STOPPED', bg=PRIMARY if run else '#eeeeee', fg='white' if run else INK)
-    rep_timer_update(); dash_drain(); dash_state_update(); lu_poll()
+    rep_timer_update(); dash_drain(); dash_state_update(); lu_poll(); ld_poll()
     if tick[0] % 4 == 1: board_update()
     root.after(500, poll)
 
