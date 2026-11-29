@@ -2457,6 +2457,8 @@ def dash_drain():
     for k in ('leave', 'cpl'):                                                      # new unread Leave / CPL mail -> LeaveUplift (preview + Yes, or straight away with Auto-post)
         for r in res[k]:
             if r['id'] in DASH['new'] and r.get('unread'): lu_enqueue(k, r)
+    for r in res['roster']:                                                         # new unread Roster mail -> tm_UploadRoster.aspx (preview + Yes, or straight away with Auto-upload)
+        if r['id'] in DASH['new'] and r.get('unread'): ru_enqueue(r)
     for r in res['delete']:                                                         # new unread Leave Deletion mail -> the leaves are looked up on MULeavesDel (read only)
         if r['id'] in DASH['new'] and r.get('unread'): ld_enqueue(r)
     dash_sub.set(f'{res["folder"]}   |   modules are detected from the mail subject / attachment names')
@@ -3028,6 +3030,150 @@ def conn_text(ip):
     if not ms or ms['online'] is None: return '\u25cb Checking...', MUTED
     return ('\u25cf Connected', GREEN) if ms['online'] else ('\u25cf Offline', ERROR_RED)
 
+# ================================================================ Roster Updating backend: https://mydecibel.com/TMS/tm_UploadRoster.aspx
+# Page flow (from the saved page): Client list (Service Tyres Private Limited) -> Choose File (the roster Excel) -> [Upload File] button.
+# The form is multipart/form-data, so the Excel is sent as a file part together with the ASP.NET hidden fields (__VIEWSTATE ...).
+# Mail (roster Excel / CSV attachment) -> preview / confirm (or straight away with 'Auto-upload roster') -> upload -> page message is logged.
+RU_URL = 'https://mydecibel.com/TMS/tm_UploadRoster.aspx'
+cfg.setdefault('ru_auto', False); cfg.setdefault('ru_mark_read', False)
+RU_DONE_FILE, RU_LOG_FILE = os.path.join(APP, 'roster_done.json'), os.path.join(APP, 'roster_log.csv')
+RU_UI, RU_LOCK = queue.Queue(), threading.Lock()
+
+
+def ru_multipart(fields, file_field, file_name, file_bytes):
+    """fields = [(name, value)], one file part -> (body bytes, content-type)."""
+    b = '----EnrollSync' + hashlib.md5(os.urandom(16)).hexdigest(); out = io.BytesIO()
+    for n, v in fields:
+        out.write(f'--{b}\r\nContent-Disposition: form-data; name="{n}"\r\n\r\n'.encode('utf-8')); out.write(str(v).encode('utf-8')); out.write(b'\r\n')
+    ctype = 'application/vnd.ms-excel' if file_name.lower().endswith(('.xls', '.csv')) else 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+    out.write(f'--{b}\r\nContent-Disposition: form-data; name="{file_field}"; filename="{file_name}"\r\nContent-Type: {ctype}\r\n\r\n'.encode('utf-8'))
+    out.write(file_bytes); out.write(f'\r\n--{b}--\r\n'.encode('utf-8'))
+    return out.getvalue(), f'multipart/form-data; boundary={b}'
+
+
+def ru_log(subj, fname, ok, msg):
+    try:
+        new = not os.path.isfile(RU_LOG_FILE)
+        with open(RU_LOG_FILE, 'a', newline='', encoding='utf-8-sig') as f:
+            w = csv.writer(f)
+            if new: w.writerow(['Time', 'Mail subject', 'File', 'Result', 'Page message'])
+            w.writerow([datetime.now().strftime('%Y-%m-%d %H:%M:%S'), subj, fname, {True: 'UPLOADED', False: 'FAILED', None: 'NOT CONFIRMED'}[ok], msg])
+    except OSError: pass
+
+
+def ru_upload(files, manual=True):
+    """files = [(file name, bytes)] -> [(file name, ok, page message)]. Every file is uploaded once (Upload File pressed once per file)."""
+    who = (cfg.get('dc_user', ''), cfg.get('dc_pass', ''))
+    if not all(who): raise ValueError('enter the Decibel User ID and Password in the Login window')
+    if not manual and LIST.get('refused') == who: raise LoginFailed('this Decibel login was refused earlier - correct it in the Login window')
+    ses = DcSession(*who); ses.timeout = 300
+    has_login = lambda: _dc_has_login(ses.page, ses.url)
+
+    def dump(why):
+        try:
+            with open(os.path.join(APP, 'last_roster.html'), 'w', encoding='utf-8') as f: f.write(f'<!-- {why} -->\n{ses.page}')
+        except OSError: pass
+
+    def enter():
+        ses.go(RU_URL)
+        if has_login():                                                                # same login steps as the other modules
+            ses.login_on(1); ses.go(RU_URL)
+            if has_login():
+                ses.go(cfg.get('login_url') or LOGIN_URL)
+                if has_login(): ses.login_on(1)
+                ses.go(RU_URL)
+        if has_login(): LIST['refused'] = who; dump('still on the login page'); raise LoginFailed('Decibel login failed - check the User ID / password')
+
+    def find():
+        f = next((f for f in _dc_forms(ses.page) if any(e['t'] == 'file' and e.get('n') for e in f['els'])), None)
+        if f is None: dump('upload form not found'); raise ValueError('Upload Roster page not recognised (no file box) - saved as last_roster.html in the EnrollSync settings folder')
+        fn = next(e['n'] for e in f['els'] if e['t'] == 'file' and e.get('n'))
+        sel = next((e for e in f['els'] if e['t'] == 'select' and e.get('n') and any(CLIENT_RE.search(' '.join(tx.lower().split())) for _, tx, _ in e['opts'])), None)
+        if sel is None: dump('client not in the list'); raise ValueError('client "Service Tyres Private Limited" not in the Client list')
+        cv = next(v for v, tx, s in sel['opts'] if CLIENT_RE.search(' '.join(tx.lower().split())))
+        btn = next((e for e in f['els'] if e['t'] in ('submit', 'button') and e.get('n') and not e.get('dis')
+                    and ((e.get('n') or '').lower().endswith('pb_uploadfile') or (e.get('v') or '').strip().lower() == 'upload file')), None)
+        if btn is None: dump('Upload File button not found'); raise ValueError('the Upload File button was not found - saved as last_roster.html')
+        return f, fn, sel['n'], cv, btn, urllib.parse.urljoin(ses.url, f['action'])
+
+    out = []
+    for name, raw in files:
+        try:
+            enter(); form, fn, sn, cv, btn, action = find()                           # fresh page (fresh __VIEWSTATE) for every file
+            before = set(re.split(r'(?<=[.!?])\s+', _dc_plain(ses.page)))
+            body, ctype = ru_multipart(_dc_payload(form, {sn: cv, '__EVENTTARGET': '', '__EVENTARGUMENT': ''}, btn['n']), fn, name, raw)
+            with ses.op.open(urllib.request.Request(action, data=body, headers={'Content-Type': ctype}), timeout=ses.timeout) as r:
+                ses.url, resp, hd = r.geturl(), r.read(), r.headers
+            enc = re.search(r'charset=([\w-]+)', hd.get('Content-Type', '').lower())
+            ses.page = resp.decode(enc.group(1) if enc else 'utf-8', 'replace')
+            dump(f'uploaded {name}')
+            alerts = [htmllib.unescape(m[1]).strip() for m in re.findall(r"alert\(\s*(['\"])(.*?)\1\s*\)", ses.page, re.S)]          # ASP.NET often answers with a JavaScript alert
+            spans = [_dc_plain(m) for m in re.findall(r'<span[^>]*id="[^"]*(?:_Msg|lbl_Status)"[^>]*>(.*?)</span>', ses.page, re.S | re.I)]
+            new = [s for s in re.split(r'(?<=[.!?])\s+', _dc_plain(ses.page)) if s and s not in before]
+            msg = ' | '.join([m for m in alerts + spans if m] or new)[:400] or 'the page showed no message (see last_roster.html)'
+            low = msg.lower()
+            ok = False if any(w in low for w in _LU_BAD) else True if any(w in low for w in _LU_GOOD) else None
+            out.append((name, ok, msg))
+        except LoginFailed: raise
+        except Exception as e: out.append((name, False, str(e)))
+    return out
+
+
+def ru_job(job):
+    """Thread: read the mail's Excel / CSV attachments and hand them to the window (preview / confirm)."""
+    try:
+        subj, files = lu_read_mail(job['id']); RU_UI.put((job, subj, files))
+    except Exception as e: log(f'Roster Updating: mail could not be read ({e})')
+
+
+def ru_enqueue(r, manual=False): threading.Thread(target=ru_job, args=({'id': r['id'], 'manual': manual},), daemon=True).start()
+
+
+def ru_thread(job, subj, files):
+    with RU_LOCK:                                                                      # one upload at a time
+        try: res = ru_upload(files, manual=job.get('manual', False))
+        except Exception as e: res = [(n, False, str(e)) for n, _ in files]
+    for name, ok, msg in res:
+        ru_log(subj, name, ok, msg)
+        log(f'Roster Updating "{subj}" / {name}: ' + {True: 'UPLOADED', False: 'FAILED', None: 'NOT CONFIRMED - check the result in Decibel'}[ok] + f' - {msg}')
+    if res and all(ok is not False for _, ok, _ in res):
+        done = load_json(RU_DONE_FILE, {}); done[job['id']] = datetime.now().strftime('%Y-%m-%d %H:%M:%S'); save_json(RU_DONE_FILE, done)
+        if cfg.get('ru_mark_read'): lu_mark_read(job['id'])
+
+
+def ru_poll():
+    try: job, subj, files = RU_UI.get_nowait()
+    except queue.Empty: return
+    if not files:
+        log(f'Roster Updating "{subj}": no Excel / CSV attachment - nothing to upload')
+        if job.get('manual'): messagebox.showwarning('Roster Updating', 'This mail has no Excel / CSV attachment.')
+        return
+    again = job['id'] in load_json(RU_DONE_FILE, {})
+    t = f'Roster Updating\nMail: {subj}\n\nThese file(s) will be uploaded to Upload Roster (Client: Service Tyres Private Limited):\n\n' + '\n'.join(f'  {n}   ({max(1, len(b) // 1024)} KB)' for n, b in files)
+    if again: t += '\n\nWARNING: this mail was already uploaded before.'
+    if cfg.get('ru_auto') and not again and not job.get('manual'): go = True
+    else: go = messagebox.askyesno('Roster Updating', t + '\n\nUpload now?')
+    if go: threading.Thread(target=ru_thread, args=(job, subj, files), daemon=True).start()
+    else: log(f'Roster Updating "{subj}": cancelled - nothing was uploaded')
+
+
+ru_auto_v = tk.BooleanVar(value=bool(cfg.get('ru_auto')))
+
+
+def ru_auto_changed():
+    cfg['ru_auto'] = ru_auto_v.get(); save_json(CFG_FILE, cfg)
+    log('Roster auto-upload is ' + ('ON: new roster mails with an Excel are uploaded without asking' if cfg['ru_auto'] else 'OFF: every upload is shown first and needs a click on Yes'))
+
+
+def ru_upload_selected():
+    sel = unread_tv.selection()
+    if not sel or sel[0] not in DASH.get('rows', {}): messagebox.showinfo('Roster Updating', 'Click one mail in the Unread Mails list first.'); return
+    r = DASH['rows'][sel[0]]; ru_enqueue(r, manual=True); log(f'Roster Updating: reading "{r["subj"]}" ...')
+
+
+ttk.Checkbutton(dc, text='Auto-upload roster', variable=ru_auto_v, style='Card.TCheckbutton', command=ru_auto_changed).pack(side='left', padx=(16, 0))
+ttk.Button(dc, text='Upload selected mail \u2192 Roster', command=ru_upload_selected).pack(side='left', padx=(10, 0))
+
 
 tick = [0]
 
@@ -3042,7 +3188,7 @@ def poll():
         for lb_, v_ in zip(r['cnt'], info_vals(ip)): lb_.config(text=v_)
     run = bool(auto_t[0] and auto_t[0].is_alive() and not STOP.is_set())
     pill.config(text='\u25cf  RUNNING' if run else '\u25cf  STOPPED', bg=PRIMARY if run else '#eeeeee', fg='white' if run else INK)
-    rep_timer_update(); dash_drain(); dash_state_update(); lu_poll(); ld_poll()
+    rep_timer_update(); dash_drain(); dash_state_update(); lu_poll(); ld_poll(); ru_poll()
     if tick[0] % 4 == 1: board_update()
     root.after(500, poll)
 
@@ -3058,3 +3204,4 @@ else:
 
 # build 2026-11-28 (mail test: win32timezone optional, reply OK button)
 # build 2026-11-28 (light dashboard: Unread Mails + 3 module boxes + Email Replies box; mail flies into a box, lid opens/closes, mail comes out and goes to Email Replies)
+# build 2026-11-29 (Roster Updating module: roster Excel from the mail -> tm_UploadRoster.aspx, Client = Service Tyres, Upload File)
