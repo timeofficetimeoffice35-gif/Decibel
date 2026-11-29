@@ -470,7 +470,7 @@ def _dc_has_login(page, url=''):
         pws = [e for e in f['els'] if e['t'] == 'password']
         if not pws: continue
         names = ' '.join((e.get('n') or '') for e in f['els']).lower()
-        if 'btn_getreport' in names or 'pb_getreport' in names or 'ddl_companyname' in names or 'cbl_fields' in names: continue          # the report page (with its hidden Change Password box)
+        if 'btn_getreport' in names or 'pb_getreport' in names or 'ddl_companyname' in names or 'cbl_fields' in names or 'wc_ddl_employee' in names or 'ddl_searchoptions' in names or 'gv_deletions' in names: continue          # the report page (with its hidden Change Password box)
         if len(pws) == 1 or 'login' in url.lower(): return True
     return False
 
@@ -2763,17 +2763,27 @@ LD_UI, LD_LOCK = queue.Queue(), threading.Lock()
 
 
 def dc_enter(ses, url):
-    """Open `url` with the Decibel login (same steps as the other modules). Raises LoginFailed if the login is refused."""
+    """Open `url` with the Decibel login. This host (hrms1) has its own login page, so every login page on the way is tried: the one the site shows by itself,
+    the main login page, and /login.aspx of the host itself. Each Login control of a page is pressed at most once. Raises LoginFailed (with what was tried) if refused."""
     has_login = lambda: _dc_has_login(ses.page, ses.url)
+    pu = urllib.parse.urlparse(url); own = f'{pu.scheme}://{pu.netloc}/login.aspx'
+
+    def dump(why):
+        try:
+            with open(os.path.join(APP, 'last_leavedel_login.html'), 'w', encoding='utf-8') as f: f.write(f'<!-- {why} | url: {ses.url} | tried: {ses.tried} -->\n{ses.page}')
+        except OSError: pass
+
     ses.go(url)
+    for login_page in (None, cfg.get('login_url') or LOGIN_URL, own):
+        if not has_login(): break
+        try:
+            if login_page: ses.go(login_page)
+            if has_login(): ses.login_on(3)
+        except LoginFailed: raise
+        except Exception as e: log(f'Leave Deletion: login step failed ({e})')
+        ses.go(url)
     if has_login():
-        ses.login_on(1); ses.go(url)
-        if has_login():
-            ses.go(cfg.get('login_url') or LOGIN_URL)
-            if has_login(): ses.login_on(1)
-            ses.go(url)
-    if has_login():
-        LIST['refused'] = (ses.user, ses.pw); raise LoginFailed('Decibel login failed - check the User ID / password')
+        dump('still on the login page'); raise LoginFailed(f'Decibel login failed on {pu.netloc} - check the User ID / password (page: {ses.url}; tried: {", ".join(ses.tried) or "nothing"}; saved as last_leavedel_login.html)')
 
 
 def ld_form(ses): return next((f for f in _dc_forms(ses.page) if _dc_name(f, 'ddl_Client') or _dc_name(f, 'wc_ddl_Employee')), None)
@@ -2911,6 +2921,7 @@ def ld_rows_from_text(subj, text, recv=None):
 
 def ld_job(job):
     """Thread: read the mail, build the searches, run them (read only), hand the result to the window."""
+    subj = ''
     try:
         subj, files, text, recv = lu_read_mail(job['id'], body=True); rows, problems = [], []
         for name, raw in files:                                                                   # Excel / CSV is optional
@@ -2923,7 +2934,7 @@ def ld_job(job):
         if rows:
             with LD_LOCK: res = ld_run(ld_items(rows), manual=job.get('manual', False))
         LD_UI.put((job, subj, res, problems))
-    except Exception as e: log(f'Leave Deletion: {e}'); LD_UI.put((job, '', [], [str(e)]))
+    except Exception as e: log(f'Leave Deletion: {e}'); LD_UI.put((job, subj, [], [str(e)]))
 
 
 def ld_enqueue(r, manual=False, bx=None): threading.Thread(target=ld_job, args=({'id': r['id'], 'manual': manual, 'bx': bx},), daemon=True).start()
@@ -2935,7 +2946,7 @@ def ld_text(res, problems):
         body = rows[1:] if len(rows) > 1 else []
         t += f'{emp}  {lt or "(any type)"}  {mo:%b %Y}:  ' + (f'{len(body)} leave row(s) found' if body else 'nothing found') + (f'  [{note}]' if note else '') + '\n'
         t += ''.join('      ' + ' | '.join(c for c in r if c) + '\n' for r in body[:6])
-    if problems: t += '\nSkipped: ' + '; '.join(problems[:5]) + '\n'
+    if problems: t += '\nProblem: ' + '; '.join(problems[:5]) + '\n'
     return t or 'nothing to look up\n'
 
 
@@ -2965,8 +2976,9 @@ def ld_manual():
     threading.Thread(target=work, daemon=True).start(); log(f'Leave Deletion: looking up {emp.strip()} ...')
 
 
-ttk.Button(dc, style='Dash.TButton', text='Deletion: look up Emp ID', command=ld_manual).pack(side='left', padx=(10, 0))
-ttk.Button(dc, style='Dash.TButton', text='Deletion: check selected mail', command=ld_check_selected).pack(side='left', padx=(10, 0))
+dc2 = tk.Frame(tab_dash, bg=BG); dc2.pack(fill='x', padx=12, pady=(0, 4), after=dc)
+ttk.Button(dc2, style='Dash.TButton', text='Deletion: look up Emp ID', command=ld_manual).pack(side='left')
+ttk.Button(dc2, style='Dash.TButton', text='Deletion: check selected mail', command=ld_check_selected).pack(side='left', padx=(10, 0))
 
 
 # ================================================================ Email tab
