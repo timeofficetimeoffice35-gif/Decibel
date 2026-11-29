@@ -2211,22 +2211,49 @@ tk.Frame(dlh, bg=PRIMARY, width=5).pack(side='left', fill='y')
 tk.Label(dlh, text='Unread Mails', font=('Segoe UI', 13, 'bold'), fg=INK, bg='#f4f7fc').pack(side='left', padx=14, pady=14)
 unread_badge = tk.Label(dlh, text='0', font=('Segoe UI', 11, 'bold'), fg='white', bg=PRIMARY, padx=14, pady=2); unread_badge.pack(side='right', padx=14)
 tk.Frame(dleft, bg=INK, height=2).pack(fill='x')
+dbar = tk.Frame(dleft, bg='white'); dbar.pack(fill='x', padx=6, pady=(8, 0))                    # one button per box: tick the mails, then press the box they should go into
+for _i, (_k, _t) in enumerate((('leave', 'Simple\nLeaves'), ('cpl', 'CPL\nPosting'), ('delete', 'Leave\nDeletion'), ('roster', 'Roster\nUpdating'), ('reply', 'Email\nReplies'))):
+    dbar.columnconfigure(_i, weight=1, uniform='bx')
+    tk.Button(dbar, text=_t, font=('Segoe UI', 8, 'bold'), fg='white', bg=MODS[_k]['color'], activebackground=mix(MODS[_k]['color'], '#000000', 0.2), activeforeground='white',
+              relief='flat', bd=0, pady=4, cursor='hand2', command=lambda k=_k: bx_click(k)).grid(row=0, column=_i, sticky='ew', padx=2)
 dwrap = tk.Frame(dleft, bg='white'); dwrap.pack(fill='both', expand=True, padx=6, pady=(6, 0))
-unread_tv = ttk.Treeview(dwrap, columns=('time', 'from', 'subj', 'att'), show='headings', style='Dash.Treeview')
-for _k, _t, _w, _st in (('time', 'Received', 80, False), ('from', 'From', 120, False), ('subj', 'Subject', 190, True), ('att', 'Att', 34, False)): unread_tv.heading(_k, text=_t); unread_tv.column(_k, width=_w, anchor='w', stretch=_st)
+unread_tv = ttk.Treeview(dwrap, columns=('chk', 'time', 'from', 'subj', 'att', 'state'), show='headings', style='Dash.Treeview')
+for _k, _t, _w, _st in (('chk', '', 30, False), ('time', 'Received', 72, False), ('from', 'From', 96, False), ('subj', 'Subject', 120, True), ('att', 'Att', 30, False), ('state', 'Status', 92, False)): unread_tv.heading(_k, text=_t); unread_tv.column(_k, width=_w, anchor='center' if _k == 'chk' else 'w', stretch=_st)
 _sc = ttk.Scrollbar(dwrap, orient='vertical', command=unread_tv.yview); unread_tv.configure(yscrollcommand=_sc.set); _sc.pack(side='right', fill='y'); unread_tv.pack(side='left', fill='both', expand=True)
 unread_tv.tag_configure('odd', background='#f8f9fb'); unread_tv.tag_configure('new', background='#e3f4e6')
+DASH.setdefault('chk', set()); DASH.setdefault('mstate', {})                                         # ticked mails / what happened to each mail (box + Processing | Completed | ...)
+CHK_ON, CHK_OFF = '\u2611', '\u2610'
+
+
+def chk_toggle(iid):
+    DASH['chk'] ^= {iid}; unread_tv.set(iid, 'chk', CHK_ON if iid in DASH['chk'] else CHK_OFF)
+
+
+def chk_click(ev):
+    if unread_tv.identify_region(ev.x, ev.y) == 'cell' and unread_tv.identify_column(ev.x) == '#1':
+        iid = unread_tv.identify_row(ev.y)
+        if iid: chk_toggle(iid)
+        return 'break'
+
+
+def chk_all():
+    ids = list(unread_tv.get_children()); on = bool(ids) and not all(i in DASH['chk'] for i in ids)
+    for i in ids: (DASH['chk'].add if on else DASH['chk'].discard)(i); unread_tv.set(i, 'chk', CHK_ON if on else CHK_OFF)
+    unread_tv.heading('chk', text=CHK_ON if on else CHK_OFF)
+
+
+unread_tv.bind('<Button-1>', chk_click); unread_tv.heading('chk', text=CHK_OFF, command=chk_all)
 unread_foot = tk.Label(dleft, text='', font=('Segoe UI', 8), fg=MUTED, bg='white', anchor='w'); unread_foot.pack(fill='x', padx=12, pady=(4, 8))
 
 CV = tk.Canvas(dbody, bg=BG, highlightthickness=0); CV.grid(row=0, column=1, sticky='nsew', padx=(14, 0))
-G = {'box': {}, 'counts': {k: 0 for k in MODS}, 'status': {k: 'Idle' for k in MODS}, 'jobs': [], 'days': 7, 'test': 0, 'dyn': set(), 'err': False}
+G = {'box': {}, 'counts': {k: 0 for k in MODS}, 'status': {k: 'Idle' for k in MODS}, 'jobs': [], 'days': 7, 'test': 0, 'dyn': set(), 'err': False, 'badge': {}, 'dirty': False}
 
 
 def dash_layout(w, h):
     """Three rows: Simple Leaves + CPL  /  Leave Deletion + Roster Updating  /  Email Replies in the middle at the bottom."""
     low = h < 470                                                                          # low window: Email Replies moves between the two rows, so nothing overlaps
-    bw = max(130, min(w * 0.28, 205, (h - 56) / 1.8 if low else (h - 68) / 2.7)); bh = bw * 0.60; lid = bw * 0.30
-    top1 = lid + 20; top3 = h - bh - 24; top2 = top3 if low else (top1 + top3) / 2
+    bw = max(130, min(w * 0.28, 205, (h - 70) / 1.8 if low else (h - 84) / 2.7)); bh = bw * 0.60; lid = bw * 0.30
+    top1 = lid + 34; top3 = h - bh - 24; top2 = top3 if low else (top1 + top3) / 2
     cl = lambda x: max(bw / 2 + 8, min(w - bw / 2 - 8, x))
     left, right, centre = cl(w * 0.18), cl(w * (0.82 if low else 0.77)), cl(w * (0.50 if low else 0.48))
     G['box'] = {'leave': {'cx': left, 'top': top1}, 'cpl': {'cx': right, 'top': top1}, 'delete': {'cx': left, 'top': top2}, 'roster': {'cx': right, 'top': top2},
@@ -2255,9 +2282,10 @@ def _draw_box(k, theta, envs, glow, ring, tag):
     CV.create_rectangle(x0, y0, x1, y1, fill=mix(col, '#ffffff', 0.90), outline=col, width=3, tags=tag)                                                                                       # front of the box
     CV.create_rectangle(x0 + 16, y0 + 9, x1 - 16, y0 + 15, fill=mix(col, '#000000', 0.30), outline='', tags=tag)                                                                              # mail slot
     nf, tf = max(16, int(b['h'] * 0.21)), max(8, min(10, int(b['w'] * 0.05)))
-    CV.create_text(b['cx'], y0 + b['h'] * 0.33, text=str(G['counts'][k]), fill=col, font=('Segoe UI', nf, 'bold'), tags=tag)
-    CV.create_text(b['cx'], y0 + b['h'] * 0.64, text=MODS[k]['title'], fill=INK, font=('Segoe UI', tf, 'bold'), justify='center', tags=tag)
+    CV.create_text(b['cx'], y0 + b['h'] * 0.50, text=MODS[k]['title'], fill=INK, font=('Segoe UI', tf + 2, 'bold'), justify='center', tags=tag)
     CV.create_text(b['cx'], y0 + b['h'] * 0.88, text=G['status'][k] if G['status'][k] != 'Idle' or k == 'reply' else f"last {G['days']} days", fill=MUTED, font=('Segoe UI', 8), tags=tag)
+    bd = G['badge'].get(k)                                                         # status ABOVE the box: Processing ... / Completed / Failed
+    if bd: CV.create_text(b['cx'], y0 - b['lid'] - 14, text=bd[0], fill={'busy': '#e08a00', 'ok': '#1a7f37', 'bad': '#c62828'}.get(bd[1], MUTED), font=('Segoe UI', 10, 'bold'), tags=tag)
 
 
 def dash_draw_static():
@@ -2308,6 +2336,13 @@ def _fx_tick():
 
             for j in G['jobs']:
                 k = j['key']; col = MODS[k]['color']; e = now - j['t0'] + (A6 - 0.5 if k == 'reply' else 0)
+                if j.get('mode') == 'in':                                                # mail goes into the box, the lid closes, the mail stays inside
+                    if e >= A3: redraw = True; continue
+                    keep.append(j); b = G['box'][k]; slot = (b['cx'], b['top'] - 50); s = st(k); inside = b['top'] + 16
+                    if e < A1: path((10, slot[1] + 45), slot, e / A1, col); s['theta'] = max(s['theta'], LID_OPEN * _ease((e / A1 - 0.45) / 0.55))
+                    elif e < A2: p = _ease((e - A1) / T_ENTER); s['theta'] = LID_OPEN; s['envs'].append((slot[0], slot[1] + (inside - slot[1]) * p, 1.0 - 0.15 * p))
+                    else: p = (e - A2) / T_CLOSE; s['theta'] = max(s['theta'], LID_OPEN * (1 - _ease(p * 1.4))); s['glow'] = max(s['glow'], math.sin(p * math.pi))
+                    continue
                 if e >= A8:                                                              # finished
                     G['status'][k] = 'Idle' if k != 'reply' else G['status'][k]; G['status']['reply'] = 'Last reply ' + datetime.now().strftime('%H:%M:%S'); redraw = True; continue
                 keep.append(j)
@@ -2429,11 +2464,13 @@ def dash_loop():
 
 
 def dash_fill_unread(rows):
+    y = unread_tv.yview()[0]
     unread_tv.delete(*unread_tv.get_children())
-    DASH['rows'] = {r['id']: r for r in rows}
+    DASH['rows'] = {r['id']: r for r in rows}; DASH['chk'] &= set(DASH['rows'])
     for i, r in enumerate(rows):
-        unread_tv.insert('', 'end', iid=r['id'], values=[r['time'], r['from'], r['subj'], r['att']], tags=(['odd'] if i % 2 else []) + (['new'] if r['id'] in DASH['new'] else []))
-    unread_badge.config(text=str(len(rows)))
+        unread_tv.insert('', 'end', iid=r['id'], values=[CHK_ON if r['id'] in DASH['chk'] else CHK_OFF, r['time'], r['from'], r['subj'], r['att'], bx_state_text(r['id'])],
+                         tags=(['odd'] if i % 2 else []) + (['new'] if r['id'] in DASH['new'] else []))
+    unread_tv.yview_moveto(y); unread_badge.config(text=str(len(rows)))
 
 
 def dash_drain():
@@ -2452,15 +2489,16 @@ def dash_drain():
     G['days'] = res['days']
     for k in MODULES: G['counts'][k] = len(res[k])
     dash_draw_static()
-    for k in MODULES:                                                               # new mail of a module -> the mail goes into the Email Replies box
-        if any(r['id'] in DASH['new'] for r in res[k]): dash_fire(k)
-    for k in ('leave', 'cpl'):                                                      # new unread Leave / CPL mail -> LeaveUplift (preview + Yes, or straight away with Auto-post)
-        for r in res[k]:
-            if r['id'] in DASH['new'] and r.get('unread'): lu_enqueue(k, r)
-    for r in res['roster']:                                                         # new unread Roster mail -> tm_UploadRoster.aspx (preview + Yes, or straight away with Auto-upload)
-        if r['id'] in DASH['new'] and r.get('unread'): ru_enqueue(r)
-    for r in res['delete']:                                                         # new unread Leave Deletion mail -> the leaves are looked up on MULeavesDel (read only)
-        if r['id'] in DASH['new'] and r.get('unread'): ld_enqueue(r)
+    if cfg.get('dash_auto'):                                                         # old behaviour (config.json: "dash_auto": true) - normally OFF: the box buttons decide
+        for k in MODULES:                                                               # new mail of a module -> the mail goes into the Email Replies box
+            if any(r['id'] in DASH['new'] for r in res[k]): dash_fire(k)
+        for k in ('leave', 'cpl'):                                                      # new unread Leave / CPL mail -> LeaveUplift (preview + Yes, or straight away with Auto-post)
+            for r in res[k]:
+                if r['id'] in DASH['new'] and r.get('unread'): lu_enqueue(k, r)
+        for r in res['roster']:                                                         # new unread Roster mail -> tm_UploadRoster.aspx (preview + Yes, or straight away with Auto-upload)
+            if r['id'] in DASH['new'] and r.get('unread'): ru_enqueue(r)
+        for r in res['delete']:                                                         # new unread Leave Deletion mail -> the leaves are looked up on MULeavesDel (read only)
+            if r['id'] in DASH['new'] and r.get('unread'): ld_enqueue(r)
     dash_sub.set(f'{res["folder"]}   |   modules are detected from the mail subject / attachment names')
     DASH['status'] = ('\u25cf  LIVE  ' + f'{res["time"]:%H:%M:%S}', GREEN)
 
@@ -2640,12 +2678,12 @@ def lu_job(job):
             try: r, p = lu_rows_from_sheet(raw, job['kind']); rows += r; problems += [f'{name}: {x}' for x in p]
             except Exception as e: problems.append(f'{name}: {e}')
         LU_UI.put((job, subj, rows, problems))
-    except Exception as e: log(f'LeaveUplift: mail could not be read ({e})')
+    except Exception as e: log(f'LeaveUplift: mail could not be read ({e})'); bx_end(job, 'bad')
 
 
-def lu_enqueue(kind, r, manual=False):
+def lu_enqueue(kind, r, manual=False, bx=None):
     """kind = 'leave' | 'cpl'; r = a mail row of the dashboard."""
-    threading.Thread(target=lu_job, args=({'id': r['id'], 'kind': kind, 'manual': manual},), daemon=True).start()
+    threading.Thread(target=lu_job, args=({'id': r['id'], 'kind': kind, 'manual': manual, 'bx': bx},), daemon=True).start()
 
 
 def lu_post_thread(job, subj, rows):
@@ -2655,6 +2693,7 @@ def lu_post_thread(job, subj, rows):
         except Exception as e: ok, msg = False, str(e)
     lu_log(kind, subj, len(rows), ok, msg)
     log(f'LeaveUplift [{mod}] {len(rows)} row(s) from "{subj}": ' + {True: 'POSTED', False: 'FAILED', None: 'NOT CONFIRMED - check the result in Decibel'}[ok] + f' - {msg}')
+    bx_end(job, 'bad' if ok is False else 'ok')
     if ok is not False:
         done = load_json(LU_DONE_FILE, {}); done[job['id']] = datetime.now().strftime('%Y-%m-%d %H:%M:%S'); save_json(LU_DONE_FILE, done)
         if cfg.get('lu_mark_read'): lu_mark_read(job['id'])
@@ -2675,14 +2714,14 @@ def lu_poll():
     except queue.Empty: return
     mod = 'CPL Posting' if job['kind'] == 'cpl' else 'Simple Leaves Posting'
     if not rows:
-        log(f'LeaveUplift [{mod}] "{subj}": nothing to post - ' + '; '.join(problems[:3]))
+        log(f'LeaveUplift [{mod}] "{subj}": nothing to post - ' + '; '.join(problems[:3])); bx_end(job, 'bad')
         if job.get('manual'): messagebox.showwarning(mod, 'Nothing to post.\n\n' + '\n'.join(problems[:8]))
         return
     again = job['id'] in load_json(LU_DONE_FILE, {})
     if cfg.get('lu_auto') and not problems and not again and not job.get('manual'): go = True
     else: go = messagebox.askyesno(mod, lu_preview(mod, subj, rows, problems, again))
     if go: threading.Thread(target=lu_post_thread, args=(job, subj, rows), daemon=True).start()
-    else: log(f'LeaveUplift [{mod}] "{subj}": cancelled - nothing was posted')
+    else: log(f'LeaveUplift [{mod}] "{subj}": cancelled - nothing was posted'); bx_end(job, 'cancel')
 
 
 # ---- LeaveUplift controls on the Dashboard strip
@@ -2832,7 +2871,7 @@ def ld_job(job):
     except Exception as e: log(f'Leave Deletion: {e}'); LD_UI.put((job, '', [], [str(e)]))
 
 
-def ld_enqueue(r, manual=False): threading.Thread(target=ld_job, args=({'id': r['id'], 'manual': manual},), daemon=True).start()
+def ld_enqueue(r, manual=False, bx=None): threading.Thread(target=ld_job, args=({'id': r['id'], 'manual': manual, 'bx': bx},), daemon=True).start()
 
 
 def ld_text(res, problems):
@@ -2848,6 +2887,7 @@ def ld_text(res, problems):
 def ld_poll():
     try: job, subj, res, problems = LD_UI.get_nowait()
     except queue.Empty: return
+    bx_end(job, 'ok' if res else 'bad')
     t = ld_text(res, problems); log(f'Leave Deletion lookup for "{subj}":\n' + t.rstrip())
     if res or job.get('manual'): messagebox.showinfo('Leave Deletion Module', f'Mail: {subj}\n\n{t}\nNothing was deleted - this step only looks the leaves up.')
 
@@ -3123,10 +3163,10 @@ def ru_job(job):
     """Thread: read the mail's Excel / CSV attachments and hand them to the window (preview / confirm)."""
     try:
         subj, files = lu_read_mail(job['id']); RU_UI.put((job, subj, files))
-    except Exception as e: log(f'Roster Updating: mail could not be read ({e})')
+    except Exception as e: log(f'Roster Updating: mail could not be read ({e})'); bx_end(job, 'bad')
 
 
-def ru_enqueue(r, manual=False): threading.Thread(target=ru_job, args=({'id': r['id'], 'manual': manual},), daemon=True).start()
+def ru_enqueue(r, manual=False, bx=None): threading.Thread(target=ru_job, args=({'id': r['id'], 'manual': manual, 'bx': bx},), daemon=True).start()
 
 
 def ru_thread(job, subj, files):
@@ -3136,6 +3176,7 @@ def ru_thread(job, subj, files):
     for name, ok, msg in res:
         ru_log(subj, name, ok, msg)
         log(f'Roster Updating "{subj}" / {name}: ' + {True: 'UPLOADED', False: 'FAILED', None: 'NOT CONFIRMED - check the result in Decibel'}[ok] + f' - {msg}')
+    bx_end(job, 'ok' if res and all(ok is not False for _, ok, _ in res) else 'bad')
     if res and all(ok is not False for _, ok, _ in res):
         done = load_json(RU_DONE_FILE, {}); done[job['id']] = datetime.now().strftime('%Y-%m-%d %H:%M:%S'); save_json(RU_DONE_FILE, done)
         if cfg.get('ru_mark_read'): lu_mark_read(job['id'])
@@ -3145,7 +3186,7 @@ def ru_poll():
     try: job, subj, files = RU_UI.get_nowait()
     except queue.Empty: return
     if not files:
-        log(f'Roster Updating "{subj}": no Excel / CSV attachment - nothing to upload')
+        log(f'Roster Updating "{subj}": no Excel / CSV attachment - nothing to upload'); bx_end(job, 'bad')
         if job.get('manual'): messagebox.showwarning('Roster Updating', 'This mail has no Excel / CSV attachment.')
         return
     again = job['id'] in load_json(RU_DONE_FILE, {})
@@ -3154,7 +3195,7 @@ def ru_poll():
     if cfg.get('ru_auto') and not again and not job.get('manual'): go = True
     else: go = messagebox.askyesno('Roster Updating', t + '\n\nUpload now?')
     if go: threading.Thread(target=ru_thread, args=(job, subj, files), daemon=True).start()
-    else: log(f'Roster Updating "{subj}": cancelled - nothing was uploaded')
+    else: log(f'Roster Updating "{subj}": cancelled - nothing was uploaded'); bx_end(job, 'cancel')
 
 
 ru_auto_v = tk.BooleanVar(value=bool(cfg.get('ru_auto')))
@@ -3171,8 +3212,139 @@ def ru_upload_selected():
     r = DASH['rows'][sel[0]]; ru_enqueue(r, manual=True); log(f'Roster Updating: reading "{r["subj"]}" ...')
 
 
-ttk.Checkbutton(dc, text='Auto-upload roster', variable=ru_auto_v, style='Card.TCheckbutton', command=ru_auto_changed).pack(side='left', padx=(16, 0))
-ttk.Button(dc, text='Upload selected mail \u2192 Roster', command=ru_upload_selected).pack(side='left', padx=(10, 0))
+
+
+# ================================================================ Unread Mails -> tick the mails -> press the button of the box -> Processing ... / Completed above the box
+#                                                                  -> Email Replies button: Reply All is sent in Outlook and the mail goes into the Email Replies box
+cfg.setdefault('dash_auto', False); cfg.setdefault('reply_text', 'OK')
+BX = {k: {'busy': 0, 'ok': 0, 'bad': 0} for k in ('leave', 'cpl', 'delete', 'roster')}
+BX_SHORT = {'leave': 'Leaves', 'cpl': 'CPL', 'delete': 'Deletion', 'roster': 'Roster'}
+BX_LOCK, RP_Q, RP = threading.Lock(), queue.Queue(), {'pending': 0, 'ok': 0, 'bad': 0}
+
+
+def bx_refresh(k):
+    b = BX[k]
+    if b['busy']: bd = ('Processing ...' if b['busy'] == 1 else f"Processing ... ({b['busy']})", 'busy')
+    elif b['ok'] and b['bad']: bd = (f"Completed {b['ok']}, failed {b['bad']}", 'bad')
+    elif b['bad']: bd = ('Failed' if b['bad'] == 1 else f"Failed ({b['bad']})", 'bad')
+    elif b['ok']: bd = ('Completed' if b['ok'] == 1 else f"Completed ({b['ok']})", 'ok')
+    else: bd = None
+    if bd: G['badge'][k] = bd
+    else: G['badge'].pop(k, None)
+    G['dirty'] = True
+
+
+def bx_start(k, mid):
+    with BX_LOCK:
+        b = BX[k]
+        if not b['busy']: b['ok'] = b['bad'] = 0                                        # a new batch starts
+        b['busy'] += 1; DASH['mstate'][mid] = (k, 'Processing'); bx_refresh(k)
+
+
+def bx_end(job, state):
+    """Called by the modules when a mail they were given by a box button is finished. state = 'ok' | 'bad' | 'cancel'."""
+    k = (job or {}).get('bx')
+    if not k: return
+    with BX_LOCK:
+        b = BX[k]; b['busy'] = max(0, b['busy'] - 1)
+        if state in ('ok', 'bad'): b[state] += 1
+        DASH['mstate'][job['id']] = (k, {'ok': 'Completed', 'bad': 'Failed', 'cancel': 'Cancelled'}[state]); bx_refresh(k)
+
+
+def bx_state_text(mid):
+    ms = DASH['mstate'].get(mid)
+    if not ms: return ''
+    k, t = ms
+    if k == 'reply': return {'Sending': '\u2709 Sending ...', 'Replied': '\u2709 Replied'}.get(t, '\u2716 Reply failed')
+    return {'Processing': '\u23f3', 'Completed': '\u2714', 'Failed': '\u2716', 'Cancelled': '\u2014'}.get(t, '') + ' ' + BX_SHORT[k]
+
+
+def bx_list_refresh():
+    for iid in unread_tv.get_children(): unread_tv.set(iid, 'state', bx_state_text(iid))
+
+
+def dash_put(k):
+    G['jobs'].append({'key': k, 't0': time.time(), 'stage': 0, 'mode': 'in'}); dash_draw_static()
+
+
+def bx_pick():
+    ids = [i for i in unread_tv.get_children() if i in DASH['chk']] or list(unread_tv.selection())        # ticked mails (or the highlighted one)
+    return [DASH['rows'][i] for i in ids if i in DASH.get('rows', {})]
+
+
+def bx_click(k):
+    picked = bx_pick()
+    if not picked:
+        messagebox.showinfo('Mail select karein', 'Pehle Unread Mails mein mail ke saamne checkbox tick karein, phir us box ka button dabayein.'); return
+    if k == 'reply': rp_start(picked); return
+    n = 0
+    for r in picked:
+        if (DASH['mstate'].get(r['id']) or ('', ''))[1] == 'Processing': continue          # already running
+        bx_start(k, r['id'])
+        if k in ('leave', 'cpl'): lu_enqueue(k, r, manual=True, bx=k)
+        elif k == 'delete': ld_enqueue(r, manual=True, bx=k)
+        else: ru_enqueue(r, manual=True, bx=k)
+        n += 1
+    if n: dash_put(k); log(f'Dashboard: {n} mail(s) sent to the {MODS[k]["title"].replace(chr(10), " ")} box')
+    bx_list_refresh()
+
+
+def rp_start(picked):
+    ok_states = ('Completed', 'Reply failed')
+    done = [r for r in picked if (DASH['mstate'].get(r['id']) or ('', ''))[1] in ok_states]
+    if not done:
+        messagebox.showinfo('Email Replies', 'Reply sirf un mails ka jata hai jin ka process Completed ho chuka ho.\n\nPehle mail ko uske box ke button se process karein; box ke upar Completed aane ke baad Email Replies dabayein.'); return
+    skip, txt = len(picked) - len(done), cfg.get('reply_text') or 'OK'
+    t = f'{len(done)} mail(s) par Reply All bheja jayega (text: "{txt}"):\n\n' + '\n'.join('  ' + r['subj'][:70] for r in done[:10]) + (f'\n  ... aur {len(done) - 10}' if len(done) > 10 else '')
+    if skip: t += f'\n\n{skip} mail(s) skip honge (unka process Completed nahi).'
+    if not messagebox.askyesno('Email Replies', t + '\n\nSend now?'): return
+    RP['pending'] += len(done); G['badge']['reply'] = ('Sending ...', 'busy'); G['dirty'] = True
+    for r in done: DASH['mstate'][r['id']] = ('reply', 'Sending')
+    bx_list_refresh(); threading.Thread(target=rp_worker, args=([r['id'] for r in done], txt), daemon=True).start()
+
+
+def rp_worker(ids, txt):
+    """Outlook (own thread): Reply All with `txt` on top (the original stays quoted below), then the mail is marked as read so it is never answered twice."""
+    try:
+        import pythoncom
+        from win32com.client import Dispatch
+    except ImportError:
+        for i in ids: RP_Q.put(('bad', i, 'pywin32 is not installed on this PC'))
+        return
+    try: import win32timezone
+    except ImportError: pass
+    pythoncom.CoInitialize()
+    try:
+        ns = Dispatch('Outlook.Application').GetNamespace('MAPI')
+        for mid in ids:
+            try:
+                m = ns.GetItemFromID(mid); r = m.ReplyAll(); subj = str(m.Subject or '')
+                try: r.HTMLBody = '<p>' + htmllib.escape(txt) + '</p>' + r.HTMLBody
+                except Exception: r.Body = txt + '\n\n' + r.Body
+                to = str(r.To or ''); r.Send()
+                try: m.UnRead = False; m.Save()
+                except Exception: pass
+                RP_Q.put(('ok', mid, f'{to}  (subject: {subj})'))
+            except Exception as e: RP_Q.put(('bad', mid, str(e)))
+    except Exception as e:
+        for i in ids: RP_Q.put(('bad', i, str(e)))
+    finally:
+        try: pythoncom.CoUninitialize()
+        except Exception: pass
+
+
+def rp_poll():
+    while True:
+        try: st, mid, d = RP_Q.get_nowait()
+        except queue.Empty: break
+        RP['pending'] = max(0, RP['pending'] - 1); RP[st] += 1
+        if st == 'ok': DASH['mstate'][mid] = ('reply', 'Replied'); dash_fire('reply'); log(f'Email Replies: Reply All sent to {d}')
+        else: DASH['mstate'][mid] = ('reply', 'Reply failed'); log(f'Email Replies: the reply could not be sent ({d})')
+        if not RP['pending']:
+            G['badge']['reply'] = (f"Reply sent ({RP['ok']})", 'ok') if not RP['bad'] else (f"Sent {RP['ok']}, failed {RP['bad']}", 'bad')
+            RP['ok'] = RP['bad'] = 0
+        G['dirty'] = True
+    if G['dirty']: G['dirty'] = False; dash_draw_static(); bx_list_refresh()
 
 
 tick = [0]
@@ -3188,7 +3360,7 @@ def poll():
         for lb_, v_ in zip(r['cnt'], info_vals(ip)): lb_.config(text=v_)
     run = bool(auto_t[0] and auto_t[0].is_alive() and not STOP.is_set())
     pill.config(text='\u25cf  RUNNING' if run else '\u25cf  STOPPED', bg=PRIMARY if run else '#eeeeee', fg='white' if run else INK)
-    rep_timer_update(); dash_drain(); dash_state_update(); lu_poll(); ld_poll(); ru_poll()
+    rep_timer_update(); dash_drain(); dash_state_update(); lu_poll(); ld_poll(); ru_poll(); rp_poll()
     if tick[0] % 4 == 1: board_update()
     root.after(500, poll)
 
@@ -3205,3 +3377,4 @@ else:
 # build 2026-11-28 (mail test: win32timezone optional, reply OK button)
 # build 2026-11-28 (light dashboard: Unread Mails + 3 module boxes + Email Replies box; mail flies into a box, lid opens/closes, mail comes out and goes to Email Replies)
 # build 2026-11-29 (Roster Updating module: roster Excel from the mail -> tm_UploadRoster.aspx, Client = Service Tyres, Upload File)
+# build 2026-11-29 (Unread Mails: tick boxes + 5 box buttons; Processing / Completed above each box; Email Replies button = Reply All)
