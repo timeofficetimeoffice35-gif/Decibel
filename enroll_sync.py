@@ -3413,7 +3413,7 @@ def lp_stage1(path, upl=True):
 
 
 def lp_stage_uplift(path):
-    """Leave Uplift only (CPL Balance unticked): no CPL Entitlement page. Every template row goes to the Leave Uplifter (CP rows as CPL, the others as they are)."""
+    """Leave Uplift only (CPL Balance unticked): no CPL Entitlement page. CPL rows are rejected (handled in 'u1'), the other leave types go through the usual verification + uplift."""
     try:
         rows = lp_parse_file(path)
         LP_Q.put(('u1', [[r['id'], lp_us(r['leave']), '9' if lp_is_cp(r['type']) else r['type'], r['ot']] for r in rows]))
@@ -3879,8 +3879,15 @@ def lp_handle(m):
             return
         lp_autosave(); lp_start_uplift(keep)
     elif kind == 'u1':                                                                              # Leave Uplift only
-        avc = m[1]; LP_STATE['ctx'] = None
-        t = f'File: {LP_STATE["file"]}\n\nCPL Balance is not ticked - the CPL Entitlement page is skipped.\n{len(avc)} row(s) will be posted to LeaveUplift and verified in Decibel.\n\nContinue?'
+        allr = m[1]; LP_STATE['ctx'] = None
+        cpl = [a for a in allr if lp_is_cp(a[2])]; avc = [a for a in allr if not lp_is_cp(a[2])]
+        for a in cpl:                                                                               # CPL needs BOTH boxes ticked (balance is created first, then the leave) -> rejected right away
+            d = lp_date(a[1]); f = d.strftime('%d-%b-%Y') if d else a[1]
+            lp4_add(a[0], f, f, 'Compensatory Leave', 'CPL rejected: tick both CP Balance and Leave Uplift to post CPL')
+        if cpl: lp_save_box(LP4)
+        if not avc:
+            LP_STATE['busy'] = False; lp_say(f'Done - {len(cpl)} CPL row(s) rejected (CPL needs both CP Balance and Leave Uplift ticked), nothing else to post.', ERROR_RED); return
+        t = f'File: {LP_STATE["file"]}\n\nCPL Balance is not ticked - the CPL Entitlement page is skipped.\n' + (f'{len(cpl)} CPL row(s) are rejected (CPL needs both boxes ticked).\n' if cpl else '') + f'{len(avc)} other leave row(s) will be verified, posted to LeaveUplift and checked in Decibel.\n\nContinue?'
         if lu_auto_v.get() or messagebox.askyesno('Leave Posting', t, parent=root): lp_start_uplift(avc)
         else: LP_STATE['busy'] = False; lp_say('Cancelled - nothing was posted.')
     elif kind == 'v1':                                                                              # verification finished
