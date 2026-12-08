@@ -1322,8 +1322,8 @@ def exit_app():
 hd = tk.Frame(root, bg='white'); hd.pack(fill='x')
 if logo: tk.Label(hd, image=logo, bg='white').pack(side='left', padx=(18, 14), pady=4)
 tb = tk.Frame(hd, bg='white'); tb.pack(side='left')
-tk.Label(tb, text='Enroll Sync', font=('Segoe UI', 21, 'bold'), fg=INK, bg='white').pack(anchor='w')
-tk.Label(tb, text='Servis Tyres  |  UFace 800 / 900 punch logs and Decibel verification reports', font=('Segoe UI', 9), fg=MUTED, bg='white').pack(anchor='w')
+tk.Label(tb, text='Leave Uploader', font=('Segoe UI', 21, 'bold'), fg=INK, bg='white').pack(anchor='w')
+tk.Label(tb, text='Servis Tyres  |  Leave posting and Decibel verification', font=('Segoe UI', 9), fg=MUTED, bg='white').pack(anchor='w')
 pill = tk.Label(hd, text='\u25cf  STOPPED', font=('Segoe UI', 10, 'bold'), fg=INK, bg='#eeeeee', padx=16, pady=6); pill.pack(side='right', padx=18)
 ttk.Button(hd, text='Exit', style='Primary.TButton', command=lambda: exit_app()).pack(side='right', padx=(0, 4))
 edit_btn = ttk.Button(hd, text='Unlock to edit', command=lambda: toggle_edit()); edit_btn.pack(side='right', padx=(0, 4))
@@ -2731,9 +2731,20 @@ def lu_post(rows, url=None, manual=True):
     if not on or ta is None:                                                           # choose the client: the page reloads itself and the paste box can appear only now
         ses.go(action, _dc_payload(form, {sn: cv, '__EVENTTARGET': sn, '__EVENTARGUMENT': ''}))
         form, ta, sn, cv, on, action = find()
+    if ta is None:                                                                     # the Client list may sit on a master page: open LeaveUplift.aspx again now that the client is chosen
+        for _try in range(2):
+            ses.go(url)
+            if has_login(): ses.login_on(1); ses.go(url)
+            try: form, ta, sn, cv, on, action = find()
+            except ValueError: continue
+            if ta is not None: break
+            ses.go(action, _dc_payload(form, {sn: cv, '__EVENTTARGET': sn, '__EVENTARGUMENT': ''}))
+            try: form, ta, sn, cv, on, action = find()
+            except ValueError: continue
+            if ta is not None: break
     if ta is None:
-        dump('paste box not found after choosing the client')
-        raise ValueError('LeaveUplift page: the paste box was not found even after choosing the Client - saved as last_leaveuplift.html in the EnrollSync settings folder (fields: ' + ', '.join(f"{e['t']}:{e.get('n') or '-'}" for e in form['els'])[:300] + ')')
+        dump(f'paste box not found after choosing the client (page url {ses.url})')
+        raise ValueError(f'LeaveUplift page: the paste box was not found even after choosing the Client (page url {ses.url}) - saved as last_leaveuplift.html in the EnrollSync settings folder (fields: ' + ', '.join(f"{e['t']}:{e.get('n') or '-'}" for e in form['els'])[:300] + ')')
     btn = next((e for e in form['els'] if e['t'] in ('submit', 'image', 'button') and e.get('n') and not e.get('dis')
                 and (re.search(r'\bpost\b', ' '.join((e.get('v') or '', e.get('x') or '')).lower()) or (e['n'] or '').lower().endswith('post'))), None)
     if btn is None: dump('Post button not found'); raise ValueError('the Post button was not found on the LeaveUplift page - saved as last_leaveuplift.html')
@@ -4025,7 +4036,7 @@ lo_o, lo_b = make_card(root, None, px=8, py=6)
 box = tk.Text(lo_b, height=2, font=('Consolas', 9), bg='#111111', fg='#f2f2f2', relief='flat', wrap='word', bd=0, padx=8, pady=6); box.pack(fill='both', expand=True)
 BD_ANCHOR = tab_rep.pack_slaves()[0]
 src_layout()                                                                                      # Status Board + timer are shown only while "Verification reports" is ticked; stays at the bottom of the tab, the rest scrolls above it
-lo_o.pack(side='bottom', fill='x', padx=12, pady=(0, 10), before=nb)
+# lo_o.pack(...)   # live log is kept as a backend only (still written to the log file), not shown on screen
 
 
 def info_vals(ip):
