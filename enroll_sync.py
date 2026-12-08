@@ -1269,6 +1269,9 @@ def _walk(w):
 def apply_lock():
     try: free = {str(mt_box), str(mt_n), str(mt_save), str(dash_on), str(src_show), str(src_login)}                                                               # the report date filters only choose what to look at
     except NameError: free = set()
+    for _n in ('lp_cpl_v', 'lp_upl_v'):
+        _v = globals().get(_n)
+        if _v is not None: free.add(str(_v))
     st = ['!disabled'] if EDIT['on'] else ['disabled']
     for w in _walk(root):
         if isinstance(w, ttk.Combobox): continue
@@ -3156,7 +3159,7 @@ def lp_write_template(path):
     ws.freeze_panes = 'A2'; ws.auto_filter.ref = 'A1:D501'; ws.sheet_view.showGridLines = False
     ws2 = wb.create_sheet('Instructions'); ws2.sheet_view.showGridLines = False
     ws2.column_dimensions['A'].width = 22; ws2.column_dimensions['B'].width = 70
-    ws2['A1'] = 'CP Balance Template - how to fill'; ws2['A1'].font = Fo(name='Segoe UI', size=14, bold=True, color='1565C0'); ws2.merge_cells('A1:B1')
+    ws2['A1'] = 'Leave Posting Template - how to fill'; ws2['A1'].font = Fo(name='Segoe UI', size=14, bold=True, color='1565C0'); ws2.merge_cells('A1:B1')
     guide = [('Emp ID', 'Employee ID, e.g. 404473 (required).'),
              ('Leave Type', 'CPL / CP / 9 / Compensatory = CPL balance. Any other leave type is sent to Leave Uplifter as it is (required).'),
              ('Leave Date', 'The date the leave is taken, e.g. 01-Dec-2026 (day-Mon-year is the safest).'),
@@ -3305,7 +3308,7 @@ def lp_message(ses, before):
     return (False if any(w in low for w in _LU_BAD) else True if any(w in low for w in _LU_GOOD) else None), msg
 
 
-def lp_stage1(path):
+def lp_stage1(path, upl=True):
     """Thread (read only): file -> login -> client -> dates -> GET -> match + tick in memory. Nothing is saved here."""
     try:
         rows = lp_parse_file(path); cp = [r for r in rows if lp_is_cp(r['type']) and r['od']]
@@ -3349,6 +3352,7 @@ def lp_stage1(path):
             d = r['od'] or lp_date(r['leave']); rej.append({'show': [r['id'], fd(d, r['ot'] or r['leave']), fd(d, r['ot'] or r['leave']), '0', why], 'file': [r['id'], r['type'], r['leave'], r['ot'], why]})
         for r in rows:
             if not lp_is_cp(r['type']):
+                if not upl: continue                                                                 # CPL Balance only: other leave types are not touched
                 d = lp_date(r['leave']); items.append({'avc': [r['id'], lp_us(r['leave']), r['type'], r['ot']], 'cp': False, 'status': 'Other leave', 'show': [r['id'], fd(d, r['leave']), fd(d, r['leave']), '1'], 'src': r}); continue
             if not r['od']: rj(r, 'OT Date missing / invalid'); continue
             k = lp_key(r['id'], r['od']); g = avail.get(k)
@@ -3361,7 +3365,15 @@ def lp_stage1(path):
             items.append({'avc': [r['id'], lp_us(r['leave']), '9', r['ot']], 'cp': True, 'status': 'Selected', 'show': [r['id'], fd(r['od']), fd(r['od']), days], 'src': r})
         n_cp = sum(1 for i in items if i['cp']); btn = lp_save_btn(form) if n_cp else None
         if n_cp and btn is None: lp_dump(ses, 'save button not found'); raise ValueError('the Save button was not found on the CPL Entitlement page - nothing was saved. last_cplentitlement.html is in the EnrollSync settings folder')
-        LP_Q.put(('a1', {'ses': ses, 'form': form, 'over': {**over, **over2}, 'btn': btn, 'items': items, 'rej': rej, 'fixed': fixed, 'range': (d_from, d_to), 'page': ses.page}))
+        LP_Q.put(('a1', {'upl': upl, 'ses': ses, 'form': form, 'over': {**over, **over2}, 'btn': btn, 'items': items, 'rej': rej, 'fixed': fixed, 'range': (d_from, d_to), 'page': ses.page}))
+    except Exception as e: LP_Q.put(('error', str(e)))
+
+
+def lp_stage_uplift(path):
+    """Leave Uplift only (CPL Balance unticked): no CPL Entitlement page. Every template row goes to the Leave Uplifter (CP rows as CPL, the others as they are)."""
+    try:
+        rows = lp_parse_file(path)
+        LP_Q.put(('u1', [[r['id'], lp_us(r['leave']), '9' if lp_is_cp(r['type']) else r['type'], r['ot']] for r in rows]))
     except Exception as e: LP_Q.put(('error', str(e)))
 
 
@@ -3473,7 +3485,7 @@ def lp_say(text, fg=MUTED): lp_status.config(text=text, fg=fg)
 
 
 def lp_template():
-    path = filedialog.asksaveasfilename(parent=root, title='Save the template', defaultextension='.xlsx', initialfile='CP_Balance_Template.xlsx', filetypes=[('Excel', '*.xlsx')])
+    path = filedialog.asksaveasfilename(parent=root, title='Save the template', defaultextension='.xlsx', initialfile='Leave Posting Template.xlsx', filetypes=[('Excel', '*.xlsx')])
     if not path: return
     try: lp_write_template(path)
     except Exception as e: messagebox.showerror('Download Template', f'The template could not be saved:\n{e}', parent=root); return
@@ -3516,6 +3528,9 @@ def lp_open_out(_e=None):
 ttk.Button(lp_bar, text='Download Template', command=lp_template).pack(side='left')
 lp_xl_btn = ttk.Button(lp_bar, text='Export to Excel', command=lp_export_grid); lp_xl_btn.state(['disabled'])                # not packed = not shown
 ttk.Button(lp_bar, text='\u21bb Refresh', command=lambda: lp_refresh()).pack(side='left', padx=(10, 0))
+lp_cpl_v, lp_upl_v = tk.BooleanVar(value=True), tk.BooleanVar(value=True)                              # which parts of the process run for the next template
+ttk.Checkbutton(lp_bar, text='CPL Balance', variable=lp_cpl_v, style='Card.TCheckbutton').pack(side='left', padx=(18, 0))
+ttk.Checkbutton(lp_bar, text='Leave Uplift', variable=lp_upl_v, style='Card.TCheckbutton').pack(side='left', padx=(10, 0))
 ttk.Checkbutton(lp_bar, text='Auto-post', variable=lu_auto_v, style='Card.TCheckbutton', command=lu_auto_changed).pack(side='left', padx=(18, 0))
 lp_choose_btn = ttk.Button(lp_bar, text='Choose File', style='Primary.TButton', command=lambda: lp_choose()); lp_choose_btn.pack(side='right'); lp_file.pack(side='right', padx=(0, 10))
 lp_status.pack(fill='x', padx=14, pady=(0, 2))
@@ -3542,9 +3557,12 @@ def lp_choose():
     if LP_STATE['busy']: messagebox.showinfo('Leave Posting', 'The last file is still being processed - please wait.', parent=root); return
     path = filedialog.askopenfilename(parent=root, title='Choose the filled template', filetypes=[('Excel', '*.xlsx *.xls *.xlsm'), ('Excel / CSV', '*.xlsx *.xls *.xlsm *.csv'), ('All files', '*.*')])
     if not path: return
+    cpl_on, upl_on = lp_cpl_v.get(), lp_upl_v.get()
+    if not cpl_on and not upl_on: messagebox.showinfo('Leave Posting', 'Tick at least one of CPL Balance / Leave Uplift.', parent=root); return
     for b in (LP1, LP2, LP3, LP4): b.clear()
-    LP_STATE.update(busy=True, file=os.path.basename(path), ctx=None, jobs=[]); lp_xl_btn.state(['disabled']); lp_out.config(text='', cursor=''); lp_file.config(text=LP_STATE['file'], fg=INK); lp_say('Logging in to Decibel and reading the CPL Entitlement list ...')
-    threading.Thread(target=lp_stage1, args=(path,), daemon=True).start()
+    LP_STATE.update(busy=True, file=os.path.basename(path), ctx=None, jobs=[]); lp_xl_btn.state(['disabled']); lp_out.config(text='', cursor=''); lp_file.config(text=LP_STATE['file'], fg=INK); LP_STATE['mode'] = ('CPL Balance + Leave Uplift' if cpl_on and upl_on else 'CPL Balance' if cpl_on else 'Leave Uplift')
+    if cpl_on: lp_say('Logging in to Decibel and reading the CPL Entitlement list ...'); threading.Thread(target=lp_stage1, args=(path, upl_on), daemon=True).start()
+    else: lp_say('Leave Uplift only: reading the file ...'); threading.Thread(target=lp_stage_uplift, args=(path,), daemon=True).start()
 
 
 def lp_start_uplift(avc_rows):
@@ -3572,7 +3590,8 @@ def lp_handle(m):
         if not ctx['items']: LP_STATE['busy'] = False; lp_autosave(); return
         t = f'File: {LP_STATE["file"]}\nCPL Entitlement list: {ctx["range"][0]:%d-%b-%Y} to {ctx["range"][1]:%d-%b-%Y}\n\n'
         t += (f'Step 1 - {n_cp} CP row(s) will be ticked and SAVED on the CPL Entitlement page (button: {ctx["btn"].get("v") or ctx["btn"].get("x") or ctx["btn"]["n"]}).\n' if n_cp else '')
-        t += f'Step 2 - {len(ctx["items"])} row(s) (AVC_Upload) will be posted to LeaveUplift and verified in Decibel.\n{len(ctx["rej"])} row(s) are rejected and will not be posted.\n\nContinue?'
+        t += (f'Step 2 - {len(ctx["items"])} row(s) (AVC_Upload) will be posted to LeaveUplift and verified in Decibel.\n' if ctx['upl'] else 'Leave Uplift is not ticked - nothing will be posted to LeaveUplift.\n')
+        t += f'{len(ctx["rej"])} row(s) are rejected and will not be posted.\n\nContinue?'
         if lu_auto_v.get() or messagebox.askyesno('Leave Posting', t, parent=root):
             if n_cp: lp_say(f'Saving {n_cp} row(s) on the CPL Entitlement page ...'); threading.Thread(target=lp_stage2, args=(ctx,), daemon=True).start()
             else: lp_autosave(); lp_start_uplift([i['avc'] for i in ctx['items']])
@@ -3588,7 +3607,16 @@ def lp_handle(m):
                 if it['cp']: LP1.set_status(it['i1'], 'Saved' if ok else 'Not confirmed')
                 keep.append(it['avc'])
         if ok is False: lp_say(f'The CPL Entitlement page did not save: {msg}', ERROR_RED)
+        if not ctx['upl']:                                                                          # CPL Balance only: the process ends after the save
+            LP_STATE['busy'] = False; lp_autosave()
+            if ok is not False: lp_say(f'Done: CPL balance {"saved" if ok else "sent (not confirmed)"} for {len(keep)} row(s). Leave Uplift was not ticked.', GREEN if ok else INK)
+            return
         lp_autosave(); lp_start_uplift(keep)
+    elif kind == 'u1':                                                                              # Leave Uplift only
+        avc = m[1]; LP_STATE['ctx'] = None
+        t = f'File: {LP_STATE["file"]}\n\nCPL Balance is not ticked - the CPL Entitlement page is skipped.\n{len(avc)} row(s) will be posted to LeaveUplift and verified in Decibel.\n\nContinue?'
+        if lu_auto_v.get() or messagebox.askyesno('Leave Posting', t, parent=root): lp_start_uplift(avc)
+        else: LP_STATE['busy'] = False; lp_say('Cancelled - nothing was posted.')
     elif kind == 'posted':
         _, ok, msg = m
         if ok is False:
