@@ -1,5 +1,5 @@
 """Enroll Sync - Servis Tyres. UFace 800 / UFace 900 (ZKTeco), talks to the machines through the ZKTeco SDK (zkemkeeper).
- * Dashboard tab: Leave Posting Dashboard (Download Template / Choose File, CPL Balance + Rejections, Leave Uplifter + Rejections).
+ * Dashboard tab: Leave Posting Dashboard (CP Balance from the template -> CPL Entitlement page -> LeaveUplift, with rejection / progress files).
  * Sourcing tab (was Verification Reports): Employee list, Work Hour (WH) and Leave Balance (LB) reports are downloaded from Decibel and updated automatically by a timer.
  * Attendance punch logs of the machines are collected (read only) and can be downloaded as Excel.
  * Daily punch logs + report files are e-mailed automatically (Email tab).
@@ -3085,16 +3085,19 @@ ttk.Button(dc2, style='Dash.TButton', text='Deletion: check selected mail', comm
 
 
 # ================================================================ Dashboard tab: LEAVE POSTING DASHBOARD
-# Download Template / Choose File / 4 boxes.  Choose File -> every row is checked (CPL balance from the LB Report of the Sourcing tab)
-#   [1] CPL Balance            : rows with a CPL balance, selected and posted to LeaveUplift (same posting as the CPL Posting module); progress file = Download Excel File
-#   [2] CPL Rejections         : rows that are not posted (bad row / no balance / Decibel refused) with the reason
-#   [3] Leave Uplifter         : posted rows wait here and are verified in Decibel (Leave Deletion page, read only) -> 'Uplifted'
-#   [4] Leave Uplifter Rejections : rows that could not be verified in Decibel, with the reason
-# Nothing of the Sourcing tab / Login / punch logs / old mail modules is changed.  Every box: tick rows (nothing ticked = all rows) -> Download Excel File.
+# Same steps as the CP Balance bookmarklet (cp-balance-uploader.js) but inside the exe, without a browser:
+#   Download Template -> Choose File (Emp ID, Leave Type, Leave Date, OT Date/Remarks) ->
+#   1) Tm_CplEntitlementAdd.aspx: login, Client = Service Tyres, From = oldest OT date, To = today, GET, grid scan:
+#        Delete visible = 'Already posted', no row = 'Not Found', else the box is ticked (CPL balance < 1 with 6:00+ Actual Hours -> 1), then SAVED  -> [1] CPL Balance / [2] CPL Rejections
+#   2) the ticked CP rows (as type 9) + the other leave types = AVC_Upload rows are posted to LeaveUplift.aspx and verified in Decibel -> [3] Leave Uplifter / [4] Leave Uplifter Rejections
+# Box 1 downloads AVC_Upload (Emp ID, Attendance Date, Leave Type, Remarks), box 2 CP_Balance_Rejection (..., Rejection Reason) - the same files as the bookmarklet.
+# Both files are also saved automatically (like the bookmarklet's auto-download) to <Reports folder>\CPL Balance after the run; Export to Excel = the CPL Entitlement grid (CP_Balance_Table).
+LP_URL = 'https://mydecibel.com/Tms/Tm_CplEntitlementAdd.aspx'
 LP_Q = queue.Queue()
-LP_STATE = {'busy': False, 'file': '', 'jobs': []}
-LP_TEMPLATE = ['Employee ID', 'From Date', 'To Date', 'Total Days', 'Remarks']
+LP_STATE = {'busy': False, 'file': '', 'ctx': None, 'jobs': []}
+LP_TEMPLATE = ['Emp ID', 'Leave Type', 'Leave Date', 'OT Date/Remarks']
 LP_ON, LP_OFF = '\u2611', '\u2610'
+LP_MON = ('jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec')
 
 
 def lp_num(v, default=1.0):
@@ -3102,44 +3105,260 @@ def lp_num(v, default=1.0):
     except ValueError: return default
 
 
-def lp_write_excel(path, headers, rows):
+def lp_write_table(path, headers, rows):
+    """.csv -> CSV (with BOM, opens in Excel); anything else -> .xlsx with the blue header of the exe."""
+    if path.lower().endswith('.csv'):
+        with open(path, 'w', newline='', encoding='utf-8-sig') as f: w = csv.writer(f); w.writerow(headers); w.writerows(rows)
+        return
     import openpyxl
     from openpyxl.styles import Alignment, Font, PatternFill
     wb = openpyxl.Workbook(); ws = wb.active; ws.title = 'Data'; ws.append(list(headers))
     for c in ws[1]: c.font = Font(bold=True, color='FFFFFF'); c.fill = PatternFill('solid', fgColor='1565C0'); c.alignment = Alignment(horizontal='center')
-    for r in rows: ws.append(list(r))
+    for r in rows: ws.append([str(x) for x in r])
     for i, h in enumerate(headers, 1):
         w = max([len(str(h))] + [len(str(r[i - 1])) for r in rows if i - 1 < len(r)]) + 3
         ws.column_dimensions[ws.cell(row=1, column=i).column_letter].width = min(max(w, 12), 60)
     ws.freeze_panes = 'A2'; wb.save(path)
 
 
-def lp_balances():
-    """LB Report (Sourcing tab) -> ({employee id: CPL balance in days}, note). (None, note) when the balance cannot be read - rows are then not rejected for balance."""
-    d = rep_folder(); path = next((os.path.join(d, REPORT_NAMES['LB'] + e) for e in REPORT_EXT if os.path.isfile(os.path.join(d, REPORT_NAMES['LB'] + e))), None)
-    if not path: return None, 'LB Report not downloaded yet - CPL balance was NOT checked'
-    out, c_emp, c_bal = {}, None, None
+def lp_date(v):
+    """Same reading as the bookmarklet: yyyy-mm-dd | dd-Mon-yyyy | Mon dd, yyyy | 12/15/2026 (month first; if the first number is above 12 it is the day) -> date or None."""
+    if isinstance(v, datetime): return v.date()
+    if isinstance(v, date): return v
+    if isinstance(v, (int, float)) and 20000 < v < 80000: return (datetime(1899, 12, 30) + timedelta(days=float(v))).date()
+    s = str(v or ''); fy = lambda y: y + 2000 if y < 100 else y
+
+    def mk(y, m, d):
+        try: return date(y, m, d)
+        except ValueError: return None
+    m = re.search(r'(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})', s)
+    if m: return mk(int(m[1]), int(m[2]), int(m[3]))
+    m = re.search(r'(\d{1,2})[-/. ]([A-Za-z]{3,9})[-/. ,]*(\d{2,4})', s)
+    if m and m[2][:3].lower() in LP_MON: return mk(fy(int(m[3])), LP_MON.index(m[2][:3].lower()) + 1, int(m[1]))
+    m = re.search(r'([A-Za-z]{3,9})[ .-]+(\d{1,2}),?[ .-]+(\d{4})', s)
+    if m and m[1][:3].lower() in LP_MON: return mk(int(m[3]), LP_MON.index(m[1][:3].lower()) + 1, int(m[2]))
+    m = re.search(r'(\d{1,2})[-/.](\d{1,2})[-/.](\d{2,4})', s)
+    if m:
+        mm, dd = int(m[1]), int(m[2])
+        if mm > 12 >= dd: mm, dd = dd, mm
+        return mk(fy(int(m[3])), mm, dd)
+    return None
+
+
+def lp_us(v): d = lp_date(v); return d.strftime('%m/%d/%Y') if d else lp_txt(v)
+def lp_txt(v): return v.strftime('%m/%d/%Y') if isinstance(v, (datetime, date)) else lu_cell(v)
+def lp_is_cp(t): return bool(re.match(r'^(9|cpl?|compensatory(\s+leave)?)$', str(t).strip(), re.I))
+def lp_key(emp, d): return f'{emp}|{d.year}-{d.month}-{d.day}'
+
+
+def lp_parse_file(path):
+    """Template (Excel or CSV): first row = header -> [{'id', 'type', 'leave', 'ot', 'od' (OT date or None)}]."""
+    reader = iter_rows(path)
+    try: raw = [list(r) for r in reader]
+    finally:
+        try: reader.close()
+        except Exception: pass
+    raw = [r for r in raw if any(str(c if c is not None else '').strip() for c in r)]
+    if not raw: raise ValueError('the file is empty')
+    rows = []
+    for r in raw[1:]:
+        r = list(r) + [''] * 4
+        if not lu_cell(r[0]) or not lu_cell(r[1]): continue
+        rows.append({'id': lu_cell(r[0]), 'type': lu_cell(r[1]), 'leave': lp_txt(r[2]), 'ot': lp_txt(r[3]), 'od': lp_date(r[3])})
+    if not rows: raise ValueError('no data rows found (columns: Emp ID, Leave Type, Leave Date, OT Date/Remarks)')
+    return rows
+
+
+def lp_dump(ses, why):
     try:
-        reader = iter_rows(path)
-        try:
-            for r in reader:
-                if c_emp is None:
-                    h = [' '.join(str(c).split()).lower() for c in r]
-                    if 'emp id' not in h: continue
-                    c_emp = h.index('emp id'); cands = [i for i, t in enumerate(h) if 'cpl' in t or 'comp' in t]
-                    if not cands: return None, 'no CPL column in the LB Report - CPL balance was NOT checked'
-                    c_bal = next((i for i in cands if 'bal' in h[i]), cands[-1]); continue
-                if len(r) > max(c_emp, c_bal) and str(r[c_emp]).strip():
-                    out[norm(r[c_emp])] = lp_num(r[c_bal], 0.0)
-        finally: reader.close()
-    except Exception as e: return None, f'LB Report could not be read ({e}) - CPL balance was NOT checked'
-    return out, 'CPL balance checked with the LB Report'
+        with open(os.path.join(APP, 'last_cplentitlement.html'), 'w', encoding='utf-8') as f: f.write(f'<!-- {why} -->\n{ses.page}')
+    except OSError: pass
+
+
+def lp_form(ses): return next((f for f in _dc_forms(ses.page) if _dc_name(f, 'pb_Get') or _dc_name(f, 'ddl_Client')), None)
+
+
+def lp_set_drop(form, suffix, val):
+    e = next((e for e in form['els'] if e['t'] == 'select' and e.get('n') and e['n'].lower().endswith(suffix.lower())), None)
+    if e is None: return None
+    nm = lambda t: LP_MON[val - 1] if 1 <= val <= 12 and t == 'm' else None
+    by_val = next((v for v, _tx, _ in e['opts'] if v == str(val)), None) or next((v for v, _tx, _ in e['opts'] if v.strip().isdigit() and int(v) == val), None)
+    by_txt = next((v for v, tx, _ in e['opts'] if tx.strip().lower() == nm('m') or (tx.strip().isdigit() and int(tx.strip()) == val)), None)
+    pick = (by_txt or by_val) if 'month' in suffix.lower() else (by_val or by_txt)
+    return (e['n'], pick) if pick is not None else None
+
+
+def lp_grid(page):
+    """The employee grid after GET -> (rows, actual-hours column) or None. Row = {emp, date, cb (name, value, ticked), cpl (name, value), hours, posted}."""
+    m = re.search(r'<table\b[^>]*id="[^"]*gv_GetEmployees".*?</table>', page, re.S | re.I)
+    if not m: return None
+    out, hcol = [], -1
+    for tr in re.findall(r'<tr\b.*?</tr>', m.group(0), re.S | re.I):
+        cells = re.findall(r'<t([dh])\b[^>]*>(.*?)</t\1>', tr, re.S | re.I)
+        if any(k.lower() == 'h' for k, _ in cells):
+            hcol = next((i for i, (_k, c) in enumerate(cells) if re.match(r'^actual\s*hours$', _dc_plain(c), re.I)), -1); continue
+        if len(cells) < 9: continue
+        emp = _dc_plain(cells[1][1]); sp = re.search(r'<span\b[^>]*id="[^"]*gv_lbl_ATDate"[^>]*>(.*?)</span>', tr, re.S | re.I)
+        dt = lp_date(_dc_plain(sp.group(1)) if sp else _dc_plain(cells[8][1]))
+        if not emp or dt is None: continue
+        shown = re.sub(r'<(a|span|button|div)\b[^>]*display\s*:\s*none[^>]*>.*?</\1>', ' ', tr, flags=re.S | re.I)
+        posted = bool(re.search('delete', _dc_plain(shown), re.I))
+        cb = cpl = None
+        for tag in re.finditer(r'<(input|a|img|button)\b((?:"[^"]*"|\'[^\']*\'|[^\'">])*)>', shown, re.I):
+            a = _dc_attrs(tag.group(2))
+            if re.search('delete', ' '.join((a.get('value', ''), a.get('title', ''), a.get('alt', ''))), re.I): posted = True
+            if tag.group(1).lower() != 'input': continue
+            if (a.get('type') or '').lower() == 'checkbox' and cb is None and a.get('name'): cb = (a['name'], a.get('value') or 'on', 'checked' in a)
+            if a.get('id', '').endswith('gv_tb_CPLBalance') and a.get('name'): cpl = (a['name'], a.get('value', ''))
+        out.append({'emp': emp, 'date': dt, 'cb': cb, 'cpl': cpl, 'hours': _dc_plain(cells[hcol][1]) if 0 <= hcol < len(cells) else '', 'posted': posted})
+    return out
+
+
+def lp_grid_table(page, over=None):
+    """The whole gv_GetEmployees grid -> (headers, rows) as the bookmarklet exports it: text boxes give their value (with the CPL balance fix), check boxes give ''."""
+    m = re.search(r'<table\b[^>]*id="[^"]*gv_GetEmployees".*?</table>', page or '', re.S | re.I)
+    if not m: return None
+    over, head, rows = over or {}, [], []
+    for tr in re.findall(r'<tr\b.*?</tr>', m.group(0), re.S | re.I):
+        cells = re.findall(r'<t([dh])\b[^>]*>(.*?)</t\1>', tr, re.S | re.I)
+        if not cells: continue
+        vals = []
+        for _k, c in cells:
+            txt = chk = None
+            for tag in re.finditer(r'<input\b((?:"[^"]*"|\'[^\']*\'|[^\'">])*)>', c, re.I):
+                a = _dc_attrs(tag.group(1)); t = (a.get('type') or 'text').lower()
+                if t == 'text' and txt is None: txt = over.get(a.get('name', ''), a.get('value', ''))
+                elif t == 'checkbox': chk = True
+            vals.append(txt if txt is not None else '' if chk else _dc_plain(c))
+        if any(k.lower() == 'h' for k, _ in cells): head = vals
+        else: rows.append(vals)
+    return head, rows
+
+
+def lp_save_btn(form):
+    bad, good = {'get', 'search', 'delete', 'reset', 'cancel', 'clear', 'close', 'export', 'excel', 'back', 'login', 'refresh', 'print'}, {'save', 'submit', 'post', 'add', 'insert', 'entitle', 'update', 'confirm', 'apply', 'upload', 'create', 'proceed'}
+    for e in form['els']:
+        if e['t'] not in ('submit', 'button', 'image') or not e.get('n') or e.get('dis'): continue
+        words = re.findall(r'[a-z]+', ' '.join((e.get('v') or '', e.get('x') or '', e['n'].split('$')[-1])).lower())
+        if not (set(words) & bad) and (set(words) & good or any(w.startswith('sav') for w in words)): return e
+    return None
+
+
+def lp_message(ses, before):
+    alerts = [htmllib.unescape(m[1]).strip() for m in re.findall(r"alert\(\s*(['\"])(.*?)\1\s*\)", ses.page, re.S)]
+    new = [s for s in re.split(r'(?<=[.!?])\s+', _dc_plain(ses.page)) if s and s not in before]
+    msg = ' | '.join(alerts + new)[:400] or 'the page showed no message'; low = msg.lower()
+    return (False if any(w in low for w in _LU_BAD) else True if any(w in low for w in _LU_GOOD) else None), msg
+
+
+def lp_stage1(path):
+    """Thread (read only): file -> login -> client -> dates -> GET -> match + tick in memory. Nothing is saved here."""
+    try:
+        rows = lp_parse_file(path); cp = [r for r in rows if lp_is_cp(r['type']) and r['od']]
+        if not cp: raise ValueError('No valid CP (9 / CP) row or OT Date found in the template')
+        who = (cfg.get('dc_user', ''), cfg.get('dc_pass', ''))
+        if not all(who): raise ValueError('enter the Decibel User ID and Password in the Login section (Sourcing tab)')
+        ses = DcSession(*who); ses.timeout = 180; dc_enter(ses, LP_URL); form = lp_form(ses)
+        if form is None: lp_dump(ses, 'form not found'); raise ValueError('CPL Entitlement page not recognised - saved as last_cplentitlement.html in the EnrollSync settings folder')
+        sel = next((e for e in form['els'] if e['t'] == 'select' and (e.get('n') or '').endswith('ddl_Client')), None)
+        cv, on = next(((v, s) for v, tx, s in (sel['opts'] if sel else []) if CLIENT_RE.search(' '.join(tx.lower().split()))), (None, False))
+        if cv is None: lp_dump(ses, 'client not in the list'); raise ValueError("Client 'Service Tyres Private Limited' not found in the list")
+        if not on:                                                                                  # choose the client (the page answers with its own postback)
+            ses.go(urllib.parse.urljoin(ses.url, form['action']), _dc_payload(form, {sel['n']: cv, '__EVENTTARGET': sel['n'], '__EVENTARGUMENT': ''})); form = lp_form(ses)
+            if form is None: lp_dump(ses, 'form lost after client'); raise ValueError('the page changed unexpectedly after choosing the client - saved as last_cplentitlement.html')
+        d_from = min(r['od'] for r in cp); d_to = date.today()
+        if d_to < d_from: d_to = d_from
+        over, bad_drop = {sel['n']: cv}, []
+        for suf, v in (('ddl_FDay', d_from.day), ('ddl_FMonth', d_from.month), ('ddl_FYear', d_from.year), ('ddl_TDay', d_to.day), ('ddl_TMonth', d_to.month), ('ddl_TYear', d_to.year)):
+            r_ = lp_set_drop(form, suf, v)
+            if r_: over[r_[0]] = r_[1]
+            else: bad_drop.append(suf)
+        if bad_drop: lp_dump(ses, 'dates'); raise ValueError(f'Could not set the From/To date in the dropdown ({d_from} -> {d_to}; missing: {", ".join(bad_drop)})')
+        sb, get = _dc_name(form, 'tb_SearchUser'), _dc_name(form, 'pb_Get')
+        if sb: over[sb] = ''
+        if not get: lp_dump(ses, 'GET button not found'); raise ValueError('the GET button was not found on the CPL Entitlement page - saved as last_cplentitlement.html')
+        data = [(a, b) for a, b in _dc_payload(form, over, get) if a != get] + [(get, 'GET')]
+        ses.go(urllib.parse.urljoin(ses.url, form['action']), _dc_with_event(data, [('__EVENTTARGET', ''), ('__EVENTARGUMENT', '')])); lp_dump(ses, f'after GET {d_from} -> {d_to}')
+        grid, form = lp_grid(ses.page), lp_form(ses)
+        if not grid or form is None:
+            em = re.search(r'id="[^"]*ErrMsg"[^>]*>(.*?)</', ses.page, re.S | re.I)
+            raise ValueError('The list did not load after GET (' + ('table found but empty' if grid is not None else 'table not found') + (f' | Message: {_dc_plain(em.group(1))}' if em and _dc_plain(em.group(1)) else '') + f' | Date range: {d_from} -> {d_to})')
+        avail, posted = {}, set()
+        for g in grid:
+            k = lp_key(g['emp'], g['date'])
+            if g['posted']: posted.add(k)
+            elif g['cb'] and k not in avail: avail[k] = g
+        items, rej, fixed, over2 = [], [], 0, {}
+        fd = lambda d, raw='': d.strftime('%d-%b-%Y') if d else raw
+
+        def rj(r, why):                                                                             # box 2 shows Employee ID, From, To, Days, Reason; the file keeps the bookmarklet columns
+            d = r['od'] or lp_date(r['leave']); rej.append({'show': [r['id'], fd(d, r['ot'] or r['leave']), fd(d, r['ot'] or r['leave']), '0', why], 'file': [r['id'], r['type'], r['leave'], r['ot'], why]})
+        for r in rows:
+            if not lp_is_cp(r['type']):
+                d = lp_date(r['leave']); items.append({'avc': [r['id'], lp_us(r['leave']), r['type'], r['ot']], 'cp': False, 'status': 'Other leave', 'show': [r['id'], fd(d, r['leave']), fd(d, r['leave']), '1'], 'src': r}); continue
+            if not r['od']: rj(r, 'OT Date missing / invalid'); continue
+            k = lp_key(r['id'], r['od']); g = avail.get(k)
+            if g is None: rj(r, 'Already posted (shows Delete) - not selected' if k in posted else 'Not Found in table (ID + OT Date)'); continue
+            if g.get('used'): rj(r, 'Duplicate row in the template (already selected)'); continue
+            g['used'] = True; days = (g['cpl'][1] or '1') if g['cpl'] else '1'
+            m = re.match(r'^(\d{1,3}):(\d{2})', g['hours'])
+            if g['cpl'] and m and int(m[1]) * 60 + int(m[2]) >= 360 and lp_num(g['cpl'][1], 99.0) < 1: over2[g['cpl'][0]] = '1'; fixed += 1; days = '1'       # 6:00+ hours but balance below 1 -> 1
+            over2[g['cb'][0]] = g['cb'][1]
+            items.append({'avc': [r['id'], lp_us(r['leave']), '9', r['ot']], 'cp': True, 'status': 'Selected', 'show': [r['id'], fd(r['od']), fd(r['od']), days], 'src': r})
+        n_cp = sum(1 for i in items if i['cp']); btn = lp_save_btn(form) if n_cp else None
+        if n_cp and btn is None: lp_dump(ses, 'save button not found'); raise ValueError('the Save button was not found on the CPL Entitlement page - nothing was saved. last_cplentitlement.html is in the EnrollSync settings folder')
+        LP_Q.put(('a1', {'ses': ses, 'form': form, 'over': {**over, **over2}, 'btn': btn, 'items': items, 'rej': rej, 'fixed': fixed, 'range': (d_from, d_to), 'page': ses.page}))
+    except Exception as e: LP_Q.put(('error', str(e)))
+
+
+def lp_stage2(ctx):
+    """Thread: SAVE the ticked rows on the CPL Entitlement page."""
+    ses, form, btn = ctx['ses'], ctx['form'], ctx['btn']
+    try:
+        before = set(re.split(r'(?<=[.!?])\s+', _dc_plain(ses.page)))
+        data = [(a, b) for a, b in _dc_payload(form, ctx['over'], btn['n'])]
+        ses.go(urllib.parse.urljoin(ses.url, form['action']), data); lp_dump(ses, 'after Save')
+        ok, msg = lp_message(ses, before)
+    except Exception as e: ok, msg = False, str(e)
+    lu_log('cpl', LP_STATE['file'], sum(1 for i in ctx['items'] if i['cp']), ok, msg); log(f'Leave Posting [CPL Entitlement] "{LP_STATE["file"]}": ' + {True: 'SAVED', False: 'FAILED', None: 'NOT CONFIRMED'}[ok] + f' - {msg}')
+    LP_Q.put(('saved', ok, msg))
+
+
+def lp_lu_row(avc):
+    """AVC_Upload row (Emp ID, Attendance Date, Leave Type, Remarks) -> the 11 LeaveUplift columns."""
+    d = lp_date(avc[1]); fmt = cfg.get('lu_date_fmt') or '%d-%b-%Y'; uid = (cfg.get('lu_userid') or cfg.get('dc_user') or '').strip()
+    lt = (cfg.get('lu_cpl_type') or 'CPL') if lp_is_cp(avc[2]) else avc[2]; lt = (cfg.get('lu_type_map') or {}).get(lt.lower(), lt)
+    if d is None: return None
+    return ['', avc[0], lt, d.strftime(fmt), d.strftime(fmt), '1', avc[3], '', '', '', uid]
+
+
+def lp_stage3(rows):
+    """Thread: post the AVC rows to LeaveUplift, then look them up in Decibel (read only)."""
+    with LU_LOCK:
+        try: ok, msg = lu_post(rows, manual=True)
+        except Exception as e: ok, msg = False, str(e)
+    lu_log('leave', LP_STATE['file'], len(rows), ok, msg); log(f'Leave Posting [LeaveUplift] {len(rows)} row(s) from "{LP_STATE["file"]}": ' + {True: 'POSTED', False: 'FAILED', None: 'NOT CONFIRMED'}[ok] + f' - {msg}')
+    LP_Q.put(('posted', ok, msg))
+    if ok is False: return
+    try:
+        with LD_LOCK: res = ld_run(ld_items(rows), manual=True)
+    except Exception as e: LP_Q.put(('verified', None, str(e))); return
+    out = []
+    for r in rows:
+        d1 = d2 = lp_date(r[3]) or parse_date(r[3]); found, note = False, ''
+        if d1 is None: out.append((False, 'Date is not readable')); continue
+        for (emp, lt, _mo), grid, nt in res:
+            if emp != r[1] or lt != r[2]: continue
+            note = nt or note
+            if any(d1 <= d <= d2 for g in grid[1:] for d in ld_dates(' '.join(str(c) for c in g if c))): found = True
+        out.append((found, '' if found else (note or 'Leave not found in Decibel after posting')))
+    LP_Q.put(('verified', out, ''))
 
 
 class LPBox(tk.Frame):
-    """One card of the Leave Posting Dashboard: title, counter, tick-box list, Download Excel File."""
-    def __init__(self, parent, title, desc, color, cols, widths, stub):
-        super().__init__(parent, bg=LINE); self.cols, self.stub, self.items = cols, stub, {}
+    """One card of the Leave Posting Dashboard: title, counter, tick-box list, Download Excel File (export_cols = the columns of the file that is downloaded)."""
+    def __init__(self, parent, title, desc, color, cols, widths, stub, export_cols=None):
+        super().__init__(parent, bg=LINE); self.cols, self.stub, self.items = cols, stub, {}; self.export_cols = export_cols or cols
         inner = tk.Frame(self, bg='white'); inner.pack(fill='both', expand=True, padx=1, pady=1)
         tk.Frame(inner, bg=color, width=5).pack(side='left', fill='y')
         body = tk.Frame(inner, bg='white'); body.pack(side='left', fill='both', expand=True, padx=14, pady=12)
@@ -3150,7 +3369,7 @@ class LPBox(tk.Frame):
         tw = tk.Frame(body, bg='white'); tw.pack(fill='both', expand=True)
         self.tree = ttk.Treeview(tw, columns=('chk',) + tuple(cols), show='headings', height=6, selectmode='none')
         self.tree.heading('chk', text=LP_OFF, command=self.toggle_all); self.tree.column('chk', width=34, anchor='center', stretch=False)
-        for c, w in zip(cols, widths): self.tree.heading(c, text=c); self.tree.column(c, width=w, anchor='w', stretch=(c in ('Status', 'Reason')))
+        for i, (c, w) in enumerate(zip(cols, widths)): self.tree.heading(c, text=c); self.tree.column(c, width=w, anchor='w', stretch=(i == len(cols) - 1))
         sb = ttk.Scrollbar(tw, orient='vertical', command=self.tree.yview); self.tree.configure(yscrollcommand=sb.set)
         self.tree.pack(side='left', fill='both', expand=True); sb.pack(side='right', fill='y')
         self.tree.tag_configure('odd', background='#f7f9fc'); self.tree.bind('<Button-1>', self._click)
@@ -3160,8 +3379,13 @@ class LPBox(tk.Frame):
 
     def clear(self): self.tree.delete(*self.tree.get_children()); self.items.clear(); self._refresh()
 
-    def add(self, vals):
-        iid = self.tree.insert('', 'end', values=(LP_OFF,) + tuple(vals), tags=('odd',) if len(self.items) % 2 else ()); self.items[iid] = [False, list(vals)]; self._refresh(); return iid
+    def add(self, vals, export=None):
+        """vals = what the box shows; export = the row written to the downloaded file (default: the shown values)."""
+        iid = self.tree.insert('', 'end', values=(LP_OFF,) + tuple(vals), tags=('odd',) if len(self.items) % 2 else ()); self.items[iid] = [False, list(vals), list(export) if export else None]; self._refresh(); return iid
+
+    def file_rows(self, ticked_only=False):
+        vs = [v for v in self.items.values() if v[0]] if ticked_only else []
+        return [(v[2] if v[2] else v[1])[:len(self.export_cols)] for v in (vs or list(self.items.values()))]
 
     def remove(self, iid):
         if iid in self.items: self.tree.delete(iid); del self.items[iid]; self._refresh()
@@ -3187,11 +3411,11 @@ class LPBox(tk.Frame):
         self.info.config(text='No data yet' if not t else (f'{n} of {t} ticked' if n else f'{t} row(s) - nothing ticked = all rows')); self.btn.state(['!disabled'] if t else ['disabled'])
 
     def download(self):
-        rows = [v[1] for v in self.items.values() if v[0]] or [v[1] for v in self.items.values()]
+        rows = self.file_rows(ticked_only=True)
         if not rows: return
-        path = filedialog.asksaveasfilename(parent=root, title='Save Excel file', defaultextension='.xlsx', initialfile=f'{self.stub}_{datetime.now():%Y%m%d_%H%M}.xlsx', filetypes=[('Excel', '*.xlsx')])
+        path = filedialog.asksaveasfilename(parent=root, title='Save Excel file', defaultextension='.xlsx', initialfile=f'{self.stub}_{datetime.now():%Y%m%d_%H%M}.xlsx', filetypes=[('Excel', '*.xlsx'), ('CSV', '*.csv')])
         if not path: return
-        try: lp_write_excel(path, self.cols, rows)
+        try: lp_write_table(path, self.export_cols, rows)
         except Exception as e: messagebox.showerror('Download Excel File', f'The file could not be saved:\n{e}', parent=root); return
         messagebox.showinfo('Download Excel File', f'{len(rows)} row(s) saved:\n{path}', parent=root)
 
@@ -3208,25 +3432,57 @@ def lp_say(text, fg=MUTED): lp_status.config(text=text, fg=fg)
 
 
 def lp_template():
-    path = filedialog.asksaveasfilename(parent=root, title='Save the template', defaultextension='.xlsx', initialfile='Leave_Posting_Template.xlsx', filetypes=[('Excel', '*.xlsx')])
+    path = filedialog.asksaveasfilename(parent=root, title='Save the template', defaultextension='.csv', initialfile='CP_Balance_Template.csv', filetypes=[('CSV', '*.csv'), ('Excel', '*.xlsx')])
     if not path: return
-    try: lp_write_excel(path, LP_TEMPLATE, [['404473', '01-Dec-2026', '01-Dec-2026', 1, 'CPL against holiday work']])
+    try: lp_write_table(path, LP_TEMPLATE, [])                                                        # header only (no sample rows, so nothing fake can be posted by mistake)
     except Exception as e: messagebox.showerror('Download Template', f'The template could not be saved:\n{e}', parent=root); return
     lp_say(f'Template saved: {path}', GREEN)
 
 
+def lp_export_grid():
+    """Export to Excel: the CPL Entitlement grid of the last run (text box values incl. the CPL balance fix), like CP_Balance_Table.xls of the bookmarklet."""
+    ctx = LP_STATE.get('ctx'); t = lp_grid_table(ctx['page'], ctx['over']) if ctx else None
+    if not t or not t[1]: messagebox.showinfo('Export to Excel', 'Table not found - please choose the template file first (the table appears after GET).', parent=root); return
+    path = filedialog.asksaveasfilename(parent=root, title='Save the CPL Entitlement table', defaultextension='.xlsx', initialfile=f'CP_Balance_Table_{datetime.now():%Y%m%d_%H%M}.xlsx', filetypes=[('Excel', '*.xlsx'), ('CSV', '*.csv')])
+    if not path: return
+    head = t[0] or [f'Col {i + 1}' for i in range(max(len(r) for r in t[1]))]
+    try: lp_write_table(path, head, t[1])
+    except Exception as e: messagebox.showerror('Export to Excel', f'The file could not be saved:\n{e}', parent=root); return
+    lp_say(f'Table exported ({len(t[1])} rows): {path}', GREEN)
+
+
+def lp_autosave():
+    """Like the bookmarklet's automatic downloads: AVC_Upload + CP_Balance_Rejection are saved to <Reports folder>\\CPL Balance (only the files that have rows)."""
+    try:
+        d = os.path.join(rep_folder(), 'CPL Balance'); os.makedirs(d, exist_ok=True); st = f'{datetime.now():%Y%m%d_%H%M%S}'; done = []
+        for box in (LP1, LP2):
+            rows = box.file_rows()
+            if rows: fp = os.path.join(d, f'{box.stub}_{st}.xlsx'); lp_write_table(fp, box.export_cols, rows); done.append(f'{box.stub} ({len(rows)})')
+        LP_STATE['out'] = d
+        txt = ('Files saved: ' + ', '.join(done) + (' - no rejections, rejection file not created' if not LP2.items else '') if done else 'No rows - no file was created') + f'  \u2192  {d}  (click to open)'
+        lp_out.config(text=txt, fg=GREEN if done else MUTED, cursor='hand2'); log(f'Leave Posting [CPL Balance] {txt}')
+    except Exception as e: lp_out.config(text=f'The files could not be saved automatically: {e}', fg=ERROR_RED, cursor='')
+
+
+def lp_open_out(_e=None):
+    if LP_STATE.get('out'):
+        try: os.startfile(LP_STATE['out'])
+        except Exception: pass
+
+
 ttk.Button(lp_bar, text='Download Template', command=lp_template).pack(side='left')
+lp_xl_btn = ttk.Button(lp_bar, text='Export to Excel', command=lp_export_grid); lp_xl_btn.pack(side='left', padx=(10, 0)); lp_xl_btn.state(['disabled'])
 ttk.Checkbutton(lp_bar, text='Auto-post', variable=lu_auto_v, style='Card.TCheckbutton', command=lu_auto_changed).pack(side='left', padx=(18, 0))
 lp_choose_btn = ttk.Button(lp_bar, text='Choose File', style='Primary.TButton', command=lambda: lp_choose()); lp_choose_btn.pack(side='right'); lp_file.pack(side='right', padx=(0, 10))
-lp_status.pack(fill='x', padx=14, pady=(0, 4))
+lp_status.pack(fill='x', padx=14, pady=(0, 2))
+lp_out = tk.Label(lp_in, text='', font=('Segoe UI', 9), fg=MUTED, bg=BG, anchor='w', justify='left', wraplength=1000); lp_out.pack(fill='x', padx=14, pady=(0, 4)); lp_out.bind('<Button-1>', lp_open_out)
 tk.Frame(lp_in, bg=LINE, height=1).pack(fill='x', padx=14, pady=(2, 6))
-lp_grid = tk.Frame(lp_in, bg=BG); lp_grid.pack(fill='both', expand=True, padx=8, pady=(0, 12))
-for _i in (0, 1): lp_grid.columnconfigure(_i, weight=1, uniform='lp')
-_LW = [104, 88, 88, 46]
-LP1 = LPBox(lp_grid, 'CPL Balance', 'Employees who have CPL balance. They are selected and posted automatically; the progress file downloads from here.', GREEN, ['Employee ID', 'From Date', 'To Date', 'Days', 'Status'], _LW + [120], 'CPL_Balance_Progress')
-LP2 = LPBox(lp_grid, 'CPL Rejections', 'Employees whose CPL balance will not be created. The details of every rejection are shown here; the rejection file downloads from here.', ERROR_RED, ['Employee ID', 'From Date', 'To Date', 'Days', 'Reason'], _LW + [190], 'CPL_Rejections')
-LP3 = LPBox(lp_grid, 'Leave Uplifter', 'Successfully posted CPL data comes here. The leave is uplifted after verification.', PRIMARY, ['Employee ID', 'From Date', 'To Date', 'Days', 'Status'], _LW + [120], 'Leave_Uplifter')
-LP4 = LPBox(lp_grid, 'Leave Uplifter Rejections', 'Rows rejected during verification, before the uplift, are shown here.', '#e08a00', ['Employee ID', 'From Date', 'To Date', 'Days', 'Reason'], _LW + [190], 'Leave_Uplifter_Rejections')
+lp_grid_f = tk.Frame(lp_in, bg=BG); lp_grid_f.pack(fill='both', expand=True, padx=8, pady=(0, 12))
+for _i in (0, 1): lp_grid_f.columnconfigure(_i, weight=1, uniform='lp')
+LP1 = LPBox(lp_grid_f, 'CPL Balance', 'Employees who have CPL balance. They are selected and posted automatically; the progress file downloads from here.', GREEN, ['Employee ID', 'From Date', 'To Date', 'Days', 'Status'], [90, 90, 90, 50, 110], 'AVC_Upload', ['Emp ID', 'Attendance Date', 'Leave Type', 'Remarks'])
+LP2 = LPBox(lp_grid_f, 'CPL Rejections', 'Employees whose CPL balance will not be created. The details of every rejection are shown here; the rejection file downloads from here.', ERROR_RED, ['Employee ID', 'From Date', 'To Date', 'Days', 'Reason'], [90, 90, 90, 50, 180], 'CP_Balance_Rejection', ['Emp ID', 'Leave Type', 'Leave Date', 'OT Date/Remarks', 'Rejection Reason'])
+LP3 = LPBox(lp_grid_f, 'Leave Uplifter', 'The successful data (AVC_Upload) comes here. The leave is uplifted after verification.', PRIMARY, ['Emp ID', 'From Date', 'To Date', 'Leave Type', 'Status'], [88, 90, 90, 70, 110], 'Leave_Uplifter')
+LP4 = LPBox(lp_grid_f, 'Leave Uplifter Rejections', 'Rows rejected during verification, before the uplift, are shown here.', '#e08a00', ['Emp ID', 'From Date', 'To Date', 'Leave Type', 'Reason'], [88, 90, 90, 70, 150], 'Leave_Uplifter_Rejections')
 for _b, _r, _c in ((LP1, 0, 0), (LP2, 0, 1), (LP3, 1, 0), (LP4, 1, 1)): _b.grid(row=_r, column=_c, sticky='nsew', padx=6, pady=6)
 
 
@@ -3234,93 +3490,71 @@ def lp_choose():
     if LP_STATE['busy']: messagebox.showinfo('Leave Posting', 'The last file is still being processed - please wait.', parent=root); return
     path = filedialog.askopenfilename(parent=root, title='Choose the filled template', filetypes=[('Excel / CSV', '*.xlsx *.xls *.xlsm *.csv'), ('All files', '*.*')])
     if not path: return
-    try:
-        with open(path, 'rb') as f: raw = f.read()
-    except OSError as e: messagebox.showerror('Choose File', f'The file could not be opened:\n{e}', parent=root); return
     for b in (LP1, LP2, LP3, LP4): b.clear()
-    LP_STATE.update(busy=True, file=os.path.basename(path), jobs=[]); lp_file.config(text=LP_STATE['file'], fg=INK); lp_say('Reading the file and checking the CPL balance ...')
-    threading.Thread(target=lp_read_job, args=(raw,), daemon=True).start()
+    LP_STATE.update(busy=True, file=os.path.basename(path), ctx=None, jobs=[]); lp_xl_btn.state(['disabled']); lp_out.config(text='', cursor=''); lp_file.config(text=LP_STATE['file'], fg=INK); lp_say('Logging in to Decibel and reading the CPL Entitlement list ...')
+    threading.Thread(target=lp_stage1, args=(path,), daemon=True).start()
 
 
-def lp_row_vals(r): return [r[1], r[3], r[4], r[5]]
-
-
-def lp_read_job(raw):
-    try:
-        rows, problems = lu_rows_from_sheet(raw, 'cpl'); bal, note = lp_balances()
-    except Exception as e: LP_Q.put(('error', str(e))); return
-    ok, bad, used = [], [], {}
-    for p in problems:
-        m = re.match(r'row (\d+): (.*)', p); bad.append([f'row {m[1]}' if m else '', '', '', '', m[2] if m else p])
-    for r in rows:
-        k, need = norm(r[1]), lp_num(r[5], 1.0)
-        if bal is not None:
-            have, total = bal.get(k), used.get(k, 0.0) + need
-            if have is None: bad.append(lp_row_vals(r) + ['Employee not found in the LB Report']); continue
-            if have < total: bad.append(lp_row_vals(r) + [f'CPL balance is {have:g} day(s), {total:g} needed']); continue
-            used[k] = total
-        ok.append(r)
-    LP_Q.put(('read', ok, bad, note))
-
-
-def lp_post_job(rows, fname):
-    with LU_LOCK:
-        try: ok, msg = lu_post(rows, manual=True)
-        except Exception as e: ok, msg = False, str(e)
-    lu_log('cpl', fname, len(rows), ok, msg); log(f'Leave Posting [CPL] {len(rows)} row(s) from "{fname}": ' + {True: 'POSTED', False: 'FAILED', None: 'NOT CONFIRMED'}[ok] + f' - {msg}')
-    LP_Q.put(('posted', ok, msg))
-
-
-def lp_verify_job(rows):
-    try:
-        with LD_LOCK: res = ld_run(ld_items(rows), manual=True)
-    except Exception as e: LP_Q.put(('verified', None, str(e))); return
-    out = []
-    for r in rows:
-        d1, d2 = parse_date(r[3]), parse_date(r[4]); found, note = False, ''
-        if d1 is None or d2 is None: out.append((False, 'Date is not readable')); continue
-        for (emp, lt, _mo), grid, nt in res:
-            if emp != r[1] or lt != r[2]: continue
-            note = nt or note
-            if any(d1 <= d <= d2 for g in grid[1:] for d in ld_dates(' '.join(str(c) for c in g if c))): found = True
-        out.append((found, '' if found else (note or 'Leave not found in Decibel after posting')))
-    LP_Q.put(('verified', out, ''))
+def lp_start_uplift(avc_rows):
+    """Main thread: the AVC rows -> Leave Uplifter box -> thread that posts + verifies."""
+    rows, LP_STATE['jobs'] = [], []
+    for a in avc_rows:
+        r = lp_lu_row(a)
+        if r is None: LP4.add([a[0], a[1], a[1], a[2], 'Date is not readable']); continue
+        rows.append(r); LP_STATE['jobs'].append({'r': r, 'i3': LP3.add([r[1], r[3], r[4], r[2], 'Posting ...'])})
+    if not rows: LP_STATE['busy'] = False; lp_say('Done - nothing to post to the Leave Uplifter.', INK); return
+    lp_say(f'Posting {len(rows)} row(s) to the Leave Uplifter ...'); threading.Thread(target=lp_stage3, args=(rows,), daemon=True).start()
 
 
 def lp_handle(m):
     kind = m[0]
     if kind == 'error':
-        LP_STATE['busy'] = False; lp_say(f'File could not be processed: {m[1]}', ERROR_RED); messagebox.showerror('Leave Posting', f'The file could not be processed:\n{m[1]}', parent=root)
-    elif kind == 'read':
-        _, ok, bad, note = m
-        LP_STATE['jobs'] = [{'r': r, 'i1': LP1.add(lp_row_vals(r) + ['Selected'])} for r in ok]
-        for b in bad: LP2.add(b)
-        lp_say(f'{len(ok)} row(s) selected, {len(bad)} rejected.  {note}.', INK)
-        if not ok: LP_STATE['busy'] = False; return
-        if lu_auto_v.get() or messagebox.askyesno('CPL Posting', lu_preview('CPL Posting', LP_STATE['file'], ok, [], False), parent=root):
-            for j in LP_STATE['jobs']: LP1.set_status(j['i1'], 'Posting ...')
-            lp_say(f'Posting {len(ok)} row(s) to LeaveUplift ...'); threading.Thread(target=lp_post_job, args=(ok, LP_STATE['file']), daemon=True).start()
+        LP_STATE['busy'] = False; lp_say(f'Could not continue: {m[1]}', ERROR_RED); messagebox.showerror('Leave Posting', f'Could not continue:\n{m[1]}', parent=root)
+    elif kind == 'a1':
+        ctx = m[1]; LP_STATE['ctx'] = ctx
+        for it in ctx['items']: it['i1'] = LP1.add(it['show'] + [it['status']], it['avc'])
+        for r in ctx['rej']: LP2.add(r['show'], r['file'])
+        lp_xl_btn.state(['!disabled'])
+        n_cp = sum(1 for i in ctx['items'] if i['cp']); n_ot = len(ctx['items']) - n_cp
+        lp_say(f'{n_cp} CP row(s) selected, {len(ctx["rej"])} rejected, {n_ot} other leave row(s).' + (f'  CPL balance set to 1 for {ctx["fixed"]} row(s).' if ctx['fixed'] else ''), INK)
+        if not ctx['items']: LP_STATE['busy'] = False; lp_autosave(); return
+        t = f'File: {LP_STATE["file"]}\nCPL Entitlement list: {ctx["range"][0]:%d-%b-%Y} to {ctx["range"][1]:%d-%b-%Y}\n\n'
+        t += (f'Step 1 - {n_cp} CP row(s) will be ticked and SAVED on the CPL Entitlement page (button: {ctx["btn"].get("v") or ctx["btn"].get("x") or ctx["btn"]["n"]}).\n' if n_cp else '')
+        t += f'Step 2 - {len(ctx["items"])} row(s) (AVC_Upload) will be posted to LeaveUplift and verified in Decibel.\n{len(ctx["rej"])} row(s) are rejected and will not be posted.\n\nContinue?'
+        if lu_auto_v.get() or messagebox.askyesno('Leave Posting', t, parent=root):
+            if n_cp: lp_say(f'Saving {n_cp} row(s) on the CPL Entitlement page ...'); threading.Thread(target=lp_stage2, args=(ctx,), daemon=True).start()
+            else: lp_autosave(); lp_start_uplift([i['avc'] for i in ctx['items']])
         else:
-            for j in LP_STATE['jobs']: LP1.set_status(j['i1'], 'Not posted')
-            LP_STATE['busy'] = False; lp_say('Cancelled - nothing was posted.')
+            for it in ctx['items']: LP1.set_status(it['i1'], 'Not saved')
+            LP_STATE['busy'] = False; lp_say('Cancelled - nothing was saved or posted.')
+    elif kind == 'saved':
+        _, ok, msg = m; ctx = LP_STATE['ctx']; keep = []
+        for it in ctx['items']:
+            if it['cp'] and ok is False:
+                why = f'Save failed: {msg}'[:200]; r = it['src']; LP1.remove(it['i1']); LP2.add(it['show'][:3] + ['0', why], [r['id'], r['type'], r['leave'], r['ot'], why])
+            else:
+                if it['cp']: LP1.set_status(it['i1'], 'Saved' if ok else 'Not confirmed')
+                keep.append(it['avc'])
+        if ok is False: lp_say(f'The CPL Entitlement page did not save: {msg}', ERROR_RED)
+        lp_autosave(); lp_start_uplift(keep)
     elif kind == 'posted':
         _, ok, msg = m
-        if ok is False:                                                                      # Decibel refused the post -> every row goes to the rejections
-            for j in LP_STATE['jobs']: LP1.remove(j['i1']); LP2.add(lp_row_vals(j['r']) + [f'Posting failed: {msg}'[:200]])
-            LP_STATE['jobs'] = []; LP_STATE['busy'] = False; lp_say(f'Posting failed: {msg}', ERROR_RED); return
-        for j in LP_STATE['jobs']:
-            LP1.set_status(j['i1'], 'Posted' if ok else 'Not confirmed'); j['i3'] = LP3.add(lp_row_vals(j['r']) + ['Awaiting verification'])
-        lp_say('Posted. Verifying the leaves in Decibel ...'); threading.Thread(target=lp_verify_job, args=([j['r'] for j in LP_STATE['jobs']],), daemon=True).start()
+        if ok is False:
+            for j in LP_STATE['jobs']: LP3.remove(j['i3']); LP4.add([j['r'][1], j['r'][3], j['r'][4], j['r'][2], f'Posting failed: {msg}'[:200]])
+            LP_STATE['jobs'] = []; LP_STATE['busy'] = False; lp_say(f'Leave Uplifter posting failed: {msg}', ERROR_RED); return
+        for j in LP_STATE['jobs']: LP3.set_status(j['i3'], 'Awaiting verification')
+        lp_say('Posted. Verifying the leaves in Decibel ...')
     elif kind == 'verified':
         _, out, err = m; LP_STATE['busy'] = False
         if out is None:
             for j in LP_STATE['jobs']: LP3.set_status(j['i3'], 'Verification failed')
             lp_say(f'Verification could not be done: {err}', ERROR_RED); return
-        good = 0
+        good = bad = 0
         for j, (found, why) in zip(LP_STATE['jobs'], out):
             if found: LP3.set_status(j['i3'], 'Uplifted'); good += 1
-            else: LP3.remove(j['i3']); LP4.add(lp_row_vals(j['r']) + [why])
-        lp_say(f'Done: {good} uplifted, {len(out) - good} rejected in verification.', GREEN if good == len(out) else INK)
+            elif 'leave type' in why.lower() and 'list' in why.lower(): LP3.set_status(j['i3'], 'Posted - check manually')          # this leave type name is not in the lookup list: cannot be verified, not a rejection
+            else: LP3.remove(j['i3']); LP4.add([j['r'][1], j['r'][3], j['r'][4], j['r'][2], why]); bad += 1
+        lp_say(f'Done: {good} uplifted, {bad} rejected in verification.', GREEN if not bad else INK)
 
 
 def lp_poll():
