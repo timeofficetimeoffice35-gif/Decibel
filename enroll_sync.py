@@ -1131,7 +1131,7 @@ def collect_logs_only(cfg):
 PRIMARY, PRIMARY_D, INK, MUTED, LINE, BG, GREEN = '#1565c0', '#0d47a1', '#1a1a1a', '#6b6b6b', '#e3e3e3', '#ffffff', '#1a7f37'  # PRIMARY = theme accent (was red, now blue)
 ERROR_RED = '#c8000f'  # kept only for error / offline status text - a status colour, not a theme colour
 FN, FB = ('Segoe UI', 10), ('Segoe UI', 10, 'bold')
-root = tk.Tk(); root.withdraw(); root.title('Enroll Sync - Servis Tyres'); root.configure(bg=BG)
+root = tk.Tk(); root.withdraw(); root.title('Leave Uploader - Servis Tyres'); root.configure(bg=BG)
 try: logo = tk.PhotoImage(data=LOGO_B64); root.iconphoto(True, logo)
 except Exception: logo = None
 _w, _h = min(1120, root.winfo_screenwidth() - 40), min(930, root.winfo_screenheight() - 90)
@@ -1314,7 +1314,7 @@ def stop_sync():
 
 
 def exit_app():
-    if not ask_password('Exit Enroll Sync - the sync and the daily e-mail stop'): return
+    if not ask_password('Exit Leave Uploader - the sync and the daily e-mail stop'): return
     STOP.set(); flush_events(); root.destroy()
 
 
@@ -1459,7 +1459,7 @@ def cycle():
 
 def sync_now(force=False, full=False):
     if not save(): return
-    if not log_only_machines(cfg): messagebox.showinfo('Enroll Sync', 'Enter at least one machine IP and tick Punch logs'); return
+    if not log_only_machines(cfg): messagebox.showinfo('Leave Uploader', 'Enter at least one machine IP and tick Punch logs'); return
     if not (auto_t[0] and auto_t[0].is_alive()): STOP.clear()
     threading.Thread(target=cycle, daemon=True).start()
 
@@ -1472,7 +1472,7 @@ def loop():
 
 def start_auto():
     if not save(): return
-    if not log_only_machines(cfg): messagebox.showinfo('Enroll Sync', 'Enter at least one machine IP and tick Punch logs'); return
+    if not log_only_machines(cfg): messagebox.showinfo('Leave Uploader', 'Enter at least one machine IP and tick Punch logs'); return
     if auto_t[0] and auto_t[0].is_alive() and not STOP.is_set(): log('Auto log collection is already running.'); return
     STOP.clear(); auto_t[0] = threading.Thread(target=loop, daemon=True); auto_t[0].start(); log(f'Auto log collection started (every {cfg["interval"]} s)')
 
@@ -4352,7 +4352,7 @@ def decibel_login_gate():
     """Sign-in window shown when the exe opens, in the design of the exe. Only the Admin and the users written in Sourcing > Login can sign in."""
     adm = cfg.get('dc_admin_user') or {}
     if not adm.get('id') or not adm.get('pw'): return True                       # no Admin set up yet (first run): nothing to check
-    win = tk.Toplevel(root); win.title('Enroll Sync - Sign in'); win.configure(bg=BG); win.resizable(False, False)
+    win = tk.Toplevel(root); win.title('Leave Uploader - Sign in'); win.configure(bg=BG); win.resizable(False, False)
     try: win.iconphoto(True, logo)
     except Exception: pass
     W, H = 620, 560
@@ -4362,8 +4362,8 @@ def decibel_login_gate():
     hd_ = tk.Frame(win, bg='white'); hd_.pack(fill='x')                          # same header as the main window: logo + title
     if logo: tk.Label(hd_, image=logo, bg='white').pack(side='left', padx=(18, 14), pady=4)
     tb_ = tk.Frame(hd_, bg='white'); tb_.pack(side='left', pady=6)
-    tk.Label(tb_, text='Enroll Sync', font=('Segoe UI', 21, 'bold'), fg=INK, bg='white').pack(anchor='w')
-    tk.Label(tb_, text='Servis Tyres  |  UFace 800 / 900 punch logs and Decibel verification reports', font=('Segoe UI', 9), fg=MUTED, bg='white').pack(anchor='w')
+    tk.Label(tb_, text='Leave Uploader', font=('Segoe UI', 21, 'bold'), fg=INK, bg='white').pack(anchor='w')
+    tk.Label(tb_, text='Servis Tyres  |  Leave posting and Decibel verification', font=('Segoe UI', 9), fg=MUTED, bg='white').pack(anchor='w')
     tk.Frame(win, bg=PRIMARY, height=4).pack(fill='x')
     tk.Label(win, text='Sign in', font=('Segoe UI', 16, 'bold'), fg=INK, bg=BG).pack(pady=(34, 2))
     tk.Label(win, text='Use your Decibel User ID and Password to open the program', font=('Segoe UI', 9), fg=MUTED, bg=BG).pack(pady=(0, 16))
