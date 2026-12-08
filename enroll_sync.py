@@ -1,5 +1,5 @@
 """Enroll Sync - Servis Tyres. UFace 800 / UFace 900 (ZKTeco), talks to the machines through the ZKTeco SDK (zkemkeeper).
- * Verification Reports tab: Employee list, Work Hour (WH) and Leave Balance (LB) reports are downloaded from Decibel and updated automatically by a timer.
+ * Sourcing tab (was Verification Reports): Employee list, Work Hour (WH) and Leave Balance (LB) reports are downloaded from Decibel and updated automatically by a timer.
  * Attendance punch logs of the machines are collected (read only) and can be downloaded as Excel.
  * Daily punch logs + report files are e-mailed automatically (Email tab).
  * Protected: the exe needs the password to open, and every entry / edit / Stop / Restore / Exit needs it too. The reset key (built into the exe, see PW_HASH) is needed to change the password and works on any PC / network.
@@ -10,7 +10,7 @@ from email.message import EmailMessage
 import html as htmllib
 from html.parser import HTMLParser
 import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 
 LOGO_B64 = 'iVBORw0KGgoAAAANSUhEUgAAAFgAAABNCAYAAAAijqMcAAAAAXNSR0IArs4c6QAAAAlwSFlzAAAOxAAADsQBlSsOGwAAABl0RVh0U29mdHdhcmUATWljcm9zb2Z0IE9mZmljZX/tNXEAAC4xSURBVHhe1VwHeJRV1n6nZpJJ750k9N5BBBRYRSy46Fp/cXV1BURdEQSWIotg7x3F8qvYfnvXVQQEEZFOKAmCJKT3nplM/d9z7wwEBMuuYZ+9eSaTzHzl3veee857yv3Mt99+OxYtWuTHSW1++HyAnz9Ggw9+3t1nMMDIH78BMIG/Djce6HLD19QCb5sTfqMRFpsdhsgI8PDDzQsX/zbB5zfByOsZ+UsNyueHgdfmr6OuerKGaz5ZNzr6PhysQQAguHwBZhiIrMEoIBN4Rwuqt+3GoU2bUbR9Bxw1VTDyMJPBAw+BkgkwGS0Iy85C9rARSBk0CJHds9QtjAavevfzegKwkdeUP9pP2ckc838IYAWBevmU1Bpg4cvXWI29b32GvZ99jsayYsRmZiN5wABEZpwGe1wqfljzNWISExDXrTOaS0tRdXA/Nr38v/AtexLJffui76WXImX0MKJpgsfnJdgCq0jvyYT06Hv9xwAW+ZJxmwzSBT8K//khNjz5v3A5nOg2fgzGn7MA4VmdYbCH6B57Pdj14osITU9G1rkTAqPwwlNTj4otudj5/gf4eM4cZA8/BcNunIbIrp3V2tArRNTDfwblkwawj4pWfqgZFLSiIowGC6W2AesfeAi7P/sn+k+chAFT/ozQ5NTDYuADJZFKoXbLVvhXrUaz2QL/lDbAwnd+Y46LQxonRF5VGzdg/aNP4p1rpuL0OTORM/Ecrd8VzBrioLFRCkQJd8cCf9IAlnF4RXeqIXK4lFx3eSU+nrsAjcVFmHT/Q0gec6qSN65uZezkHKNBW7LyL9YgqrYejtzdaC0uhz27E6/k0SrGzxM4YQnDR2DS8wOx9Znl+HLRYowsrkCfaX/R+t7v0eCKrpdrniSjd9IAVupA4KNImYxmeKqr8MmM2XC0teKiF56GvVMW/F4xUAKAvAXlzQh3dT1q1qxBkgeoKyxEfe4eBbBcy6uMHgHjqR4CaQ61YdCMvyEyMwv/vPNO+Exe9Lvur2odyIQIo5BVJGep1rECTPN9EpqfQMgy9dPCc1HD73Hhq9vvQGtTAy5Y9jhCMzPIpsgQTGaY/LKYA2Zf/W1E1bat8ObmIpRqobW5GbXffIu0888mOGZ+61NSb6JUGnm0l+JvMJrQ5cLz4Tf5sXLJUoQnxiNn0iR4hcIJpqR6qp0EcnpSANZSI/qXIHBw25e/jJIt23HRs89ocGWFC0CcAIOPkkUR0yDzb76Vf7Ua0TUNMJvDEOb2oGr7Vrhqa2CNjePEyNRxbRAzmRw1kT6qA16v6x//iKaScqy6/3HE9+xOKteT/NurbYH0qYOlV+awQwHWOk9ERgAjeDRq9bl52PLiCpw+4yZE9u5BgGSweq2Kg6B+CYcVZ4FfOEsq0Lh2PVKpVuRAm8UKV/4+1OftR+KpcUoQFR1TNxN5J9iiA3g/ueuga69G2eYtWPvQYzjv8ccBK7/h12a5wUlAuEMBDgqIDNTHgVMdYstzLyC1dxd0ueiCwAqlzAUO1GRKyRe8lEhZyJXfrkfInnzYTEb9mc+MsMpa1G3bQoCHq2O1bqWy0NRaTaiaW1kZISEYefONeHP6jShYvRJZZ03g11Q99FxE8jtaiDsUYGELHIkas7CBmp2bULRjAybcdSdFSIyMll4NqX5XFE4tLQLn8aPiq1UIo941hNgILqeJ4ER43Gj4dgMwbTpM1NuHG0/U0qt4CnWwJmjR/fuhx9gzsfO115E19g+K4vk4Ke087SPX+J3/6mCAtXwEGBf2ffIlYtNykDxsdOBzzS2CUnRYmgJ/NJMxNK/7Hhmin6m//YxbuAiaxW+FZ0ceSr5YifBuObDye5PVxlcIjFbyYwJIhc1JJYgCuMWEgeeehU/mrEL19l2IHzaQwBNeJe2/M6LHXK5DAQ6YKiUp7sZGVG7PR3xyMr65/36E+pwwmSmVBMci4NisFCwLTNSx8goJi0D1t98goqQEVivZszARFVcwUV2YEF1UhIIbbgYi7bwOwbfwGlQH/hArfATUSIDN/N8cakezhewkLRlGmw2Hvv9eAayklxN2VMSoA7DuUIC1z6ZluHH/D2hsqMaoGVOQ9/Va5D/yNFKaHAg3WdAmfFZRJ5Fm6msCKcIVRuoWL0ZQ3BNxOgQPHQ5ChNsPGxmCv0i8ErrMohKEpfBAr0guL+DiZ6V+N5ynnIL+f7oA1gg7SukRDmqjJ8iJOBntJACsNV313nyE2sMR078/Ro4aicTUDBQvuQ+24kLEmChpdCLEKVCMmbrWR47b3kge/rudHjFT4g1+fVwI34U5mEkR/IZQNHpdqLNbEH/ZJeg5ZxbCcjJhtvgZSFoDVzUpXtoRd7wjge5QgIO+mLzXlZQiKonLlJ6WSGDXv0xGZKcM7F6wGG2btiOVRs9jFhVAd4EvkWUdJz7x8JVHFvCplW1TOtqLGrcb1b2y0WnmjejyP5NhFJ3MZk9KVdTaQS9SAD4JKrhjeLDoSyHyYkiCg2ipb4Q1gbyVutGDNgJjQdK402F7YTm2L16C/R9/hk5uifMGohUSP1DgajWjwTwCdpDaCQ1RsV8aP6fbi1Irjdv54zFo7izEDRwgHrRyLoy8rjU8kjzYjObqOkQpxdXxEHecBAf6rvMKBoYhqREjRXoFM96WdEsGH9WzK0598lFsZ+y3gBw5vbUJZho9+V6Yg+jUIK6HQW0n1CLl8nmtpxW1SUlInj4NXa+/FpaoKKVuDMpN1MM0EFwfr+lqdXakVjjq2h0CsErRKCBFkjXAJtoUI2O6aqBkDnKIGCLx5MzxsRiydCHyctJw8L4HkVJSjegAv/Vqz/m4TYU+ORGthLJtxEj0vG02UsaN1bdWd5X7cIKC/fEQbHFWrMH+8f2/maYdYcHUf5FhcFc1qpGrQav4sPxLSebfFtK0ntdPRXinTihYfBcsufkIV8dICCcI2dEqQgHMX81kG6mTmc0guOQjWnEHAzqHo3JkF04HTKSH9pgYfaEOBldu0SESfBgGJSB6FBGxCSjaux++NgcMtlB+IqFLCfCIiJI9UBLF68s4ZwJMrW4UTrseIc1uSrniZidEQ65vpmTW7t4Nho3UqpFAT2DhqDPFhTaxG60MEPmcLtgTEgJTFvQbj79Cfo9POwRgZeTEhChDp5lrfLdeyH3vQ7QxyB6aJcFyAULDr700kWUfZ9yI1vJSgtymwT+sgY8erpZeIQ4GhHkNqN6aC2cNDWlcNA8UVix6Xh8TbHUMElkjY2GL1wB3dDajwyQ4qIPbr8CY7l0Vt63etRcZCmBBRysJI2ONArbA6WttReVXKxFDqgVLMFogEkkpJw0LHitSqqIXRi/CmEYy7t+PxrxdSBw5ip/riRFwlfoOiHPRxq1I6NUDhvDwwMR1vI7oEAmWMWm7pE2N/A5NTkRC167IY2Y44zyqATU2ibIpTaFDlfysbucuhtx2IiyQ1hFuK3zDQBe5mU6Ew9+GcEpnGK2mWZiIZH+ob/3VjLAxziAAK2YRuL82cEY4Cg+hbF8+RjOyppaN0u8dHxPuMIAPOxnCFAQ78t8u48dh3cOPo/VAIcI6dwpEbAMByoClL1/7DSzlVYwvUFmQYvnEWBHIarcDzYOHIOGM0aj99J9oZdooiR6giTTDJ1JMPdy0cQsTomQqjEWoOLNIMRWwmRz4hy++YLzDgowRp2r1RPEO2sEjSuT3/6vDAG6v4zTYfmSPOR1bXngFuW+/heFzb9USriRXi6+7qQmNa75BDMXSE2KCxedGCzMYlaFW2C69AP1mz0B0r16oPf887Fx0Oxxr1iIZFtgo0RFUMyW7c9FaUQZ7eoaOpRNcCSa56Rrvfv8j9Bp/lqKEsiaUGut4P6ODWYRAGFC1PupQE8udhlx5BVY//CB6nD0BUf36MDAjeWGta+t37IR35w7qVKoOjw+VXjdqunRG+owb0O1KuryhIfCQksUOG4xhzz+DnXffh0OvvIYMOjFhrPRBcQnqeA0B2MQb+1QayoDtL70GDxOqvRiXUPVEBFa88pPRfjcJFuagpPZw+iZQGyb/BwbDBY/OE8/Gvi8/w9q778d5zyyDkfw4KEgVq9fAVlktjjQqGMo0UFIHMVATO3iQuraXkyTOg4TRw9JSMOzee5DHApOCh55EakklQuraUE/9nX7uuUpKRXorvt2Eba+/jjHzb0VIUqJOiorwqvR9x0P8uwEcdB40yrL6jiZBEsBRORy6q6fNuRVvX3cji0QexqgF85SRctc2oG7d1zC521Ca0xWJN0xBFwaEzHQKPJRmqTETwHSMQ4oHCRSrfnrRaEV07oYfb18K4+YN8GzeBk9LC8x2O5wFZfhy6e3oPOE0dGYCVOf/AtbhZKBLKP5tgIOSG5TeoFcrUqbtd8BrU+qWepYg23NycMbiBfho7nzYwsIxZNbNqNy1EwW79rAs6lz0mjcT8SNHKsn20b2WokCValf0QLmCKmYsRtDP94zzxiMqMxXbFy1Ewe696FdcSr4bgw9n3YLwhBiMmjmHzI2GT+ISvI5E4E5Gukgw+bcBPhx3aLfaBFilAwWigDen+ah2e6XKJm30SJxz22346o7b4WtopDSGo/tNt2LglGtgiYtUNTsiqWbJYkheTwGrnQOxiaJbBXhdGuVDJPX5iOdfwuZlzyDvrbdQvC0XFrsVE+69F+bYWDIWt/Lw5AQ5t51t7VA98YsAK9Wq0u5aAgMaoF2njnBd+VZezpo6WOkOG8J07FeDq3PG4vpKqEAywZlnn4FzmfL5+rY7VC3DGXcvVeBK0xKmLb0+X5MNRfkU69CutvYGdb8sdhviEpKoep5ANtXCqHnzYWaI1M+shoow8zCpS1bTpDr7UxoRHM3xx/rb5+JnAA5Sda3zjFJMoJamtvny7WEQAsD6WtpQtmYVtj7+KNL+cCYGzrxFUmgq06vrbrQ0qisooH10DEbgvBeewcYnHsYHrI7sfNpY9L14EmL69FaxYzk0UOQUxDug3zVg8p23rhYH13+PnS+/ipaKSgyb8zf0nnwZz2f2WMU4pCg7MMFH6QY9Mdrl0IXg2vnRKX1pUu4lIU4tIELvjkz/r4H7ZwAOmFhVkRPwtiR7Kx1y++Cuq4enoR5OZgcchUVoYCGIkzrUuWED4iqKUFnBzy+9CGGZnbTe1Os7KJc6hEhV4SPXDc1Kx5h77kPOSk7Oa6/iA+rOlOweSB82DMkDeyM8OQnmsDAmMm0cLIfJgJG7oQG1TDcVb/yehSVb0VRXh+xTR2Lc0tsQ0b2bijVLml95eUpVnZgyiE6W/ihBkEOVNuLEEFdVXKh+dJWnKh4MrKh/E+AALnIjlf4OgZeZ4UOffIqadZvQdmA/a5oqYaA6MDW3wOhsozfVhiTmw7zGGLjrW+GprwcEYDF07X4HxEZ/Qj3qJdAmEtPMCWci8/TRKP1uC378ejXyVn6BHW+9zQA8M8VUN5ZwO7xeH9paWmFtZhSYK8DOUtfO485CzpljVQpfmkcJhbIAKkqnC7F/2gLKS60sXREvEirRvSNirsGUmjduY+Bk/dZSlZ/VwbrsU25qgZfFHzvmLkb9qy8jihmBOH4WEiDyOmzAroRIEpLvbS54IkNhionSoxL+2q7TgQ+1blUlJpQXYf90eQ3M2aWOHaleHq6SJpa2NpeVoZH82MPibL+F5VMRTJ4mpiI8NQ321GQGOmwaTAURJU3yeiJ5SpfJGI4vwIdhl8XEg0x0Rg6tXAn3gQKSDtZXULakKNGQlYHM8X9QNRbBBMKvkV49up9pCgChNezsgddfRf2K55HtlvoFu9bLAU6pOsejJHDu8TtRxtmOPOsshKakqSHrjilROHI30WmKLvGcwHcshuTRLrUs5cccE40YeXF7wIlaUEqlxMHP9a1sVzCWqYBV6GmglR7VToYqA1CTL2l+XZ3ZVFSM3Pm3IX7HPlhCmDvk9WpZXhty3VR0oucp6kPtAOH1lYYOGGAJtSrBCqyU9uvlxADLyUptmtDGJGHJK28i1cm0uM0EF8tP3dTDLt7FLLMs1plHOijVTcy7hV46Dn3/dj11pkgBgy/HWaLK5ASqJ00BHR1Y1AH3WpsaxRZ4A1meioUEJimYqdPX0ZZQg6cVko7QaRonSIh+FVMrKVVd8Bqgfkp3aUgq16xH1L5CZEhBDI26ODhueyQ6UXpN4gxJETfziVxEuvHdK+NjY+Wdvpfcv50hPTHAAamSt4Z9e2HIL6C/HwYnDUd9l06wMLLlZUGep426iYEZPwMyEcmdkDKgHyvVT4ElIlq5pSfSf4clUiZRSRffVVzYwgJI0TnBI8SOu1TRiV8F4PXAjloNelwB6Q1IaDupVVRaAGDWWSJtJuHBwUwJxVKtPqq9sg8+QSj1ewsri4xUaw6PE77uQ5EgEThZpaIS2Y9DH32GpoL9yDjjLET27EYNKOpNxIHTr8A9IsO/wIN1t1srK2GnXjVzBhsYHkxmOifjximsh+LXNDoquCvru138zy0JThmZUKDA0jwMars/lIzKcuUvneg3onrDJsYQvuHSNSN70kRE5DAZRB3tVXRPOxrttY0aUmDFaZobYD6iNzgpfpcX+1esQP1XX8GfHoecyVcivt8gdU2ZWJm2ZhrkBivPGz4YTpZaCQNpI8CxF01iDIMROBkef4refxd7WZlvrahAZf930P/pBxgrGaLc8CA3b9+3X3Q0pL9WewTaWP/lk9wZpaz+UBHzX4SOASwvsw4Co6ouV+Om1IpHGpxEtWR/CojCOLB8g/swxDMr/uBj5M2eh1BSMCclo56xhZHPPAJTROQR97a9kjtm1rSMK5FVXFYOLVq5BgfmL0ZKZQVa+OmO3YUY+eIzuk5DRaXNKk837qmn2HeZFNF5BJ/3N8WSuVCaZcNOzZ492H/73cgproXdFoWKzZux96FHMfzZ5TCR5fhVicDRs38CgPVBQQ8pMicbLYlR5L1NiGbwupgF1PvS09DtpusovBLcZpxMKT/pHGsPhHuKIVCzKmsmmIxUflhgOoI4aHok0l+7exf2/YNAMCAfw2p2F69bRG5cvWmbKlIxH0dylSMhqyQAZvPBAlR+vwmmcBvd8TEwM0RavWE94rmZMYklsB5W0O/fsBlVPCbj3HO00WIzU3WY4+OPmS7thot98bKebd8jTyF614+IZOBequGizVbU7P4BzUwQRLM063jzfgKA9aF6gTPlzvhq5LAhaNp7APHsZEpdC+vK7kJbYy2jWX+jdIUrh0GWuoFqxEhDIH6//K8cE1Ucrf0l2SXhd7GOobwEXpcDVoYQzRFR1I9+7H/uVYTvykeUNVQdy/pIJDW5ULboLlS++rra4OKV6pwIbqNl8Z6hRyd0H38eDFxFsmJKP/kM+5beBwOv0caRlf35CoY0l8DgkgSq9EeMoQnhLY1oZNwYBFj6421twS6CZ+DmRkMECzhMtDWknElnjEPG8GEqkudmEtaz/wDCjW6yHl6LAtFMh8fWNYdcPFGxKnFqZDLat1+gaZoHG3mzTtxFKTsw7XVu2OjCprU0o/Teh7C5oAi9F87lpsEsZaw8IhNKejULObxkAl5g/fadOPDyS2hZvxkGRzPAPF1XutTRdEha161FCh0aVaYaCDyEiqX+fiP8324ka+FA+Z2PRSmVdGoiZk1Hr7MnqRVdsXYdds++FSl5RZQsSqrDh/y33kDNZRcgoltPlDGHJ1X2ssoiueqa3v8U+2lPQlNS0XqIO5eefBJRDDp5hfmQtxWSDcXQkxTQRIlYQsMQ0i2L9crrwJ3SZFJuNGdkoPM1V8FC9SCJAFFISmG2w/jndbAmmZx5N1LPPAPFl09GzWPLkaLqm83IZC1Z6Yr/w3cFheh/x2IknMLZZom/pM2FkwrCSs3KjXnTAhqI/YvvRHTuDwpI0bk13LORZ/Wh780zYG1oRghVkJzKUjMlxRKvCDdztye5kWSWLVwWTg+r27hzqMc5lF5i5iyqwN7b70XCDwSXQMgqCqGwRrd44DxUguQzxmI/S7RaeC+71CJT4iMYbWvashk1VjuT1yZ0osW2cmK85DAOrwNp5N7pQ4do2iUsxhaCzD9dSCP3BROsDbTtPli79UDSsOFqhCcKf/4EYF24p0HRwW1hjgSMlKzfrTOw6YcfUPL5KqQZSGUIUJo/BNVrN2A7y/n73H8PUjgRfoKgybyqI1cTWvzOezh4y1zEl1Vx8MwIU6Faef0YjxV+J+8SEQMn68m8/iKCyAwyJUQcFzMtehglViodfNxSIG51Na27cdQExHH5ivrOf+pp2Li1K9EsqkV4t4lAebnMhT6GcA9eBnotnouKmxfCWlKjCrKd4SzWJkhUbohgaspCafarAmSWvVroKJ3JwsTYaB0m1Q5BgE5S+hmdk71+XsZANtNm9F98G0Li49Q91aJtpyMUwAFBVb69ajJripiL5InYi1IHbCz5HPDU/dg2Yx6KuB0gVR4twAlIYodDdh1A/o1zYFz+JJJOH6E6rzQSjV7p+m+xd+ESZBVXoi6CINBg+ctK4N+2F3WMQdi5Yz66V08kXXguGvbshoPlps7BfQh6BEzUi0YavTZOZlNaAtzUvY2UuJ6XXKa2C5Ryi1ftK68gg4lSKeI2iDBIQIgU0h8fifDOOj6RNGQwipPiUFFYAPukyci54lL4mh1oXPUlWmm0o8Q2yMRwdbgSk5A4dqw6T9JcJgpEW1UVDjzwBAwMYrWeNkTuAu+GXLifXYEtfNTC4PvugYXXF6Or5VOvXQ2wqAGeYlJkT1d+H54FYu6VGADpi5eWNiKzC0Y/+xy2LL0fP770EtL56IFQSnOUlU7HvgPYvfQeRPR4HjbeTC7fyir0fYvu5PItQCMnwjx5Mnpws3buzBlwuJrhHDQUPS++QN3QzqqcSrcLIRzcEFIz0Xu5t85HJbfPupjh6H3vnaRNMcpoRtPZcbDm+MDdDyGkvBYNWWmIqKlFuINAs0a4mS9zl96IytYAF7z7IXw796A1ncGhqVcigZE3aeVfr4aBHN/HgJIUc7fQMzMN6oeYfr0Vu5HqInlCQv6jy+BkQYyBAaWeD91HipeM3f+4Bx7m+3yv/R+2Uo0Nu/9uGGMjlB2Sda8SBhpsVYBPnajBdZaWoWYrQ4As5HAVHYKLtb1G1h1I1akpiqVHfXuh08TxKCcFOvT800hjPi2MNQqxNIaN69ej+JOP0O2av9AR8WHPI08gjMs3ghJYNbg/el1zNfI4MQ66pb7kNHS+7e+I7JINZ1kpCqnPW8OtCgBrejpqtm9DPesk/LYwJP/lz4gbqfVdsP3w5HK4V6+GadSpsA3qj5aXXoGdAWgT+WgTdVM4i1BM9jA4mEIqe+0tWFj8FznhUsSREUlrzDuIRu5iSlVlVrK53MeJMSNu/Jkwh0coKiYs49C7H6By+XPwkS3lzJuL6EGD1fmDH3sAufFRaHryCXhfeRlbY6Mw5M4lrCRVJFxxJi3BlFwTOZ2jsgYFL76Cqvffh3n/QYSSjhnFYFB1mFUaguqeeqqeFuRQcjyir74OXe9/EIUL/s6S0xqEUUIjXKzTXfcNQIAPrVqJ+ldeRBfOjNPk4f5hVk4+tQxNr7wOD/Vt1pJFyJx0nupM/rOvom7jJiRffhnS6ftLKKvwjbfh//FHWMaMQfb5E5UqcxE8MYSVa9ah4tVXYIiLQvq0qaj9YjVCmtrg5U4jD1ebO47bZ+XZEWyFdF6wbRecSQnodcXFjJHoRyRUbPiOXxYgRCJnvLhb1EN2BhJ4P2kCT/WmrchfegeMrBxKmjUDXa66Us+v0FHq8f533obv6xmyfWEF6l54HgcG9mFV/eVKH4v9UQAbCW7TvjxsnzUP+HI9UuhahnA/g+xBMxhpDOQY0fVCusUC0sM5dKiSaSErMv/nQnjcrCebOR/pLU6EUoJqSorRevAgCp6kdFc2kNbZVXahdfXXqsLRE5eATkvnofN1V6m+lrK6vYzAWzLS0IUF1EZbuArg13/8OaWBfPSSC7kkGWPm8rXQuLgZXP/hkYdgIEOIvflmFnF3w6E77kamECVOjIMrx8idRPGDB8DJDEf5628ipK0J1rMvRAIzKKq5PKhZ9U/EtlIHUmBEkFppNyyU7pju3dUhzoOFyGfW20IVFcFyrwyWEeynANbxfx/Vppv3Sv7jueg9eyZ2MqOSvCcPxQ8+itRRw5loyKFv4NEAS6BjB7f/h3/MfWzMHAjTahYpMLSBgqc8KCt1kVnSRVQjbn7n4W72bO6alJZFg1H31Ro0MuIWygIQEy9w8O33YFn7HaIsYVwrjGLxHEddFRpZBNh1yWJkc7O2tLrNO5C3aAn81J9ZMxYi/pSB6vMKGlFL3gGgVzcknnGammThpGI4dz/9HFyffkVe2h3dp/0Vldu2w0hVJgIh8dsWmxnxLNMyMi948PkVMFDdudLSWQZwpdoiJq3hwAG4eF6E7K0VQ04RbgoLQeKEsXRGWQVfUYPtcxfCs3IdTAP6wz78VOxijs9AHh8pE0ijWkwVYk1LQpcJ42E9lWpnzz5E7MhH4bsfoeeMm1UyQQFczSeGOFetRxr3kTVzEA1dkuDPyoGftQUGGh0zra23thaGqmr4a+vgbGtE6Mizacw6K3ZhonSGsQKnlapECiKt4uXQ/w+n9+Pj6vAaXKgUcj/qNPRfughJAV1at3cfdsz6O/x8Lk/4+ZPQ9bprZK1wo3cdqr74CCHeZlgH9IWdxSXSpLS18MN3Uf0EC1Z8FsRcdTnsPbqg7gluKue9DDKZlCp3RBgSGYBx0MBWvbQCJkcrwi/4C+JHnKI9Lv5U526H6VApOytS76d6oBHPSUUiI2duhgR2zJ2H1vfehZGClEj9X/HO+4jauFmi1Nx2xuXvc8EfZmT0kLlDNgvthHCOMN6/ipPSncXkkH168qWjpAARTc3w0YX1jRqFfg/fQ3rDcE4gXe5nQbSjqZ4PwmB2gduxynbvQSqXhtAkIaKV675Fw6dfIs5kQwsD1ebkBHg3bSH1EaeBbjF5q2vAEAxdvgz2LpmqQ7UbdyB33mwYvvkavr49VPm/NS5WSWrdNrqxrLKMYIDF3cqCbRZiG8JNKProE/w4dwmiSytRP3wIsv98Jbz1DjgJVoI8p4d6TAJNYbQXTaxxO8jgjHnbDjj7dEfWVE4e6Z/QKwszFy2MR4QxSauKwYUpUe2Fy76O4mrsuusRtNEowh6N7IXz1c5Ry7bNCJEy2SsuR+zwoQwTNKKltARJQ09Bc8EhNH23AUn8XsoVDGVFaCENjeAjcRTAZpJ8vywdN/VKSx0aGTAJYXRJAiUG0i8DJdtOY2JnXW/CkGHoRI+rleG6Q2++Qyu/Hg2ff454doyuAeoHD0bqoFNQ/QWXOA2iZAu8BMrGQTsKDzLm0IiKb75DyRPPwkbPqpFbq7IXLkD8kIHKJRV3s4rGJ6SmCRHWSFSRReykEbMw/VTDSUwqrEKtnYbtuj8zRpKK2h25aOMDlMRpUZkF6uhYAld914OwOtrQyNhJ8tRpiGaW2isOgkwahalx514kiRmj6lKPQiC/tu0vxIEp18PHaKGLghI7Zzo6XTMZO+95ACGtNID0AkOzUhE1ejRXKdVJcwMqVq5FEdlLBCvsbcz0eJmbVLUBdIr0qmMTzreXJ8bsOYiwbXtQzGfe5LO81JScgsiYONYbhCsD52JJkosW08slbCDxtpRVwNroQhr1go91uwXRUeh+80zyyiYYW4Si65SQVbbG5u9G4dXX0rNiLRrPjeUuz7LoCKSQ9nS5+BIaMCmP4gJu86Jxz17EkNlI5iCW6qnp/95hFMyAdFr/RupY8/nnI/uSS9QAXJXlMDU6dQpfAvbi/fldSKB3WOVywnLRheh65ZXameL3JCDM0NTAyypMMl/1ubjjkl0JZd7RWFeDEoIde8P16DdzpvKBYwf1QT4FrFNDG5oeWYZdK97g6g1VAS5DeTliGxwIozowcQytTJkZUzMRnpahnBQFsD0jBRnTpqB89iLuVTPC3uCEk3q5zbhTUTj9DBIfbOwN+QArE8nwOCCjGDQS9FZvG0rsZqT/fTYyJp2FMtbiOrix0MsMgk1VengRyWtEltdTihpUYKSYVebJc2agD2vQxMnQGV4ucwaAvAwtSsfcDEiIJxlvsqONaLfQManv1xN9F8ziqpMqdTZKjJVutd53rKmRMB1xp+tHDMXgRfO5pUuifbpwUBwoR205rTgDTWK9A3k8I8fpYL9KyZvjWe/W6+8zlZGUnqWMHY1DF05EzfIVSG1i1JAPcpKVKbMqcQyRfrFFDslHkiam8GksBrrooh4DnpwX3f96DVx0+fZJpWJVLa2/lfuI6RUx6SbZBpXwU0UD4vnplI6DNKSRFK22UxqyZv1NGSmhy9H9BwADe6Ji9XrGYMPBRIE4lmjjdw2+NlSmJCCZ9Wh9pxNc3kMyCxJXVnELDsoXHUqPihWUpHzicbppNOXZPqWZmeh21xLE9qaXpbLdPDeccWOBTmWSuRmRIy3nexvjFAPpcUVJjYTKakusWiaR1FMmXyU7pQib1+BybmbqqywzDinkut2nT6VTJUUr4oCJ+rBjwKJ52EZcCj76AvE0sOGUMIsYVLKJFipHF59OWEopj5pyNTpPvjxQAB5QEeLamYl8v1tvRTQ7dOC551HOQEYMo0aER+WiBGGdxhYHzUdPiSojOQ4h40aj/7RpSKTiV8uQZsTG+Gjvf9yGXN8daNqxC1ZKmUfcZB5vJA3re+21SP3DWBVD8cmDkGTdyt/iOZFbp//pUhxcuYmOTr3aNV/Nb1q7ZRPcO1ludbZKPqpNiqLeqFvd5Lw/fLYaFqoQD4sAI/84Af3Jp+1dctQyDRZciwGSFknj4yP1Kvh4JWzc0+ygqrKdOQ69brleBfa1OgmUyspKpQEMS0mnkX4UectWoOLDD1FdSr3vdFIA+WgFZr6t7EfPyy5H6nln6Q2PsnI5gdpVFk2pnnPDEOSk85F82mmoZLy2jsambu9u1iWQznD7k6woQ5Sdz9lJo9Hoh/jRoxBH42SURwjwR6RCfjx03hNYQHLqay+ifONGPr6LWwIYKI/p0R0xDOpI2amAKeIuUTpdcRbIo/E9Z9KFpBmNOPDqCt7XjejhAzHg6qt4r6HqPqbAfmYBIiQhEQMfvAvl41epDEocHYn4oXRlVaZFIms6l6ymQyXuyMxi4zH4gSWo/MM47u1qRWiv7nxiIBO1MVIkGHzcoxyukwYGtWOSFDQ2Ef2onlrJ+xt/PAhPI3el0oiGMrsT2ZUZDVl9oqhEAAJ5SAWwiUtRlr8UyQnwlthIpE88Q7081FXuRlI4LiH1bEnGRa2SHyMplyZJa3kcl3RC5ku5AqJOeBMbi0KyL5ikjgs26b7qgCx/YQ0qFCiPJBAtHEh9k7l0nnYt0qj3fPQqQ/k4RS0VEszX6kkZJrko+xvbs496BZs8R83LpKuEU/UjR3VsQOcMeR7/junKyeYr2OQ7r6wmuaiwikA9mjy8VBcQ6IyyPIomjKVe8mrfZLJFE+iVJWOSIQWMnACnntQgpljFgI80M42RvI5twWO0r62XuA4660yehCl1IPTobig9K48qUOjoJas0le5TO4PH8Ghi4lFny+O65Bjl1QXuc/gS7Y4U3WzW25h0C/yppzSYaTzytVxP9YvpJB0Dk4d/aMMrEUaVapJjjpfOlv6oGLpgqHEIPn5Pxng44K770P73UWP7yT/tun8Ep6PHc2Rk8rlC5ddd/6cQHIXT8TA9pn9H9e7oSTrOsNSkqRUkQ1HETakYmRCfGF8Fsi6DUZX67S8vavM44wrOxc+mjNRN+RJL+6+2o/ZutJvt4PWCs/9brv9L5/zS9z93L20QTajb/yMamavLpj2SMlqVvBZHRmAOZDjayeRPLxmYhJ/PycmyILh76HLOmDGD1JFEPAB2ONWGiUtKPlMWM9DOppXP5VP6UlNTMW/ePMQfkwoPzvY777yD5cuX41ImU+Uan376KRwOxjxEnx9TaiXP8kmgZzl06FBM4hP8unRh/IERtQ8++ABr1qxBcXEx2phW9zDcuGDBApx3HkOg7ZoAvmrVKnWPHxn+bOJ2MTn27rvvxogROroW3GMiRk3KEZu4cXEtI3VV48aj1w3TEM4glVqI2k7+ilWkO/CzAAcHGsONKDIw6ZSAKoA+8MADDFkewvz585FJfupyMfjBuw/g837tDBLJQN99910sW7YMEyYEH0fL+i9WCS1cuBDPPfccJk6ciOHDh+PGG29UQMnnaWlp6j7Bpp/QZ0AZKyzvu+8+db0PSZOWLFmCN998E1OnTsUFF1ygkrBubr/NYnb72Pbxxx/j4osvRi/usbvoootYUMjQAPuakpLyk2NVWo4LNoRBoEwmEoyPP4st36xDyg1T0fniS7kVTdsjccCURCthOLFK+kUJlotJR6ZPn35UZz766COU00284YYblLS2b6dxWZ1++um46aabIBI9a9YsBfiWLVvU8QLyY489poCVJlIbGhqK2bNnIzKSdQ8naDU1NQrgHTt2YD0zJ8OYVn/66adPeHzwi7179yoJF8kWgWjfRFiCq1JPZgAS4mdhaDaZEyfZ6NIZ81H++Wr0nDkdCcOGknUFWJCAfRzDGbzHrwL42BHI7AelrJFRpWMBDkryV6wFe/DBB3HXXXfhcwaEROJlmb/99tvoGyhJlQFa6W4LADJ4mcyg1IpECvjykskUiR3MYFJ3BsRFRe3cuRMyme1VVPu+OukIyP1kIjew8v61115TqkKkXfofvL7cW9TORZTyP114IWwMbmnfUwJBftjpTGQzKFTJ3aJf84F4mQvmYuj06wIhBCXIJxTifwngXxKZoD4T4EQPd+JDNq644gqMHTtW6cEQBkaCTY4VCZJJeZ+pqhI+Jy3YTuHjuLp164ZY7hISNSRSf84556jnq4keTWfe7q9/5aNrOQEC8rG6WwBM5nPaetO1fu+995RtqGAUUD4PAizvrXQ2RO1MZh8rH34It8y4JSCTZLQsITCwNMHJkICTDlLCKSP4aMg+yqHQ6kSR4xMi/C8DHOxg+31y7YFvP1gBR1oO98e1B1c+k+NkgKLbRe2I1H3yySf47rvvkJ+fr8AfM2YMRjFOLRMkx1cxGif3l2PHjRungP65JhMg15dVE1w5xx4vhlYmIY/qRDdddyxhgSpPM5oH9EEWaz9yLvkTy6ukxi2wTUGcvMM+wE978S8DHMGaBVmmstx+TRNpFuN3vCbXkevF8XHhMhli2cVoCntZyZJ+ka433nhD6WlZ7lOmTFFq5+GHH8ZZrKSPjo4+vAraX1+WvkyOrAQxyjJZx9vXJ4GaqqpKDGU+7ioG8aUJW2hkOr+Qcejoqy7GMBq5iBydWdG1wnrjjEyEFHqfyM79OnTa9ToosWLRq6urf1Z6gjxamIXo4AzWch2PF9/PRy02cNdQEp8aFWwyIXKevG5lECovLw9irETdCEjXMmB0CWPCYvBqmc46XhMpF+kWijeHW8SCAAdBDvZP08BE9OrTE3Y+ilFaG2MkzjNPw0BGxtLOGq+8Ve0wH3EsTlwwdaQ3vxng4AyKXvu1TSRUlnfw3GPPa79s2zsJ7SejR48ekJe0oFETqRfV8Wtadnb2rzlMbxanD5fcpw8mPvUYQqKi9ZMIaeTUtoSjXPxfvuRvBjho4X/50nqmj12Sv+X/4y1nue+/41meqN861Krj0vJuiyJdFDUgtc8MRkk8QpXeSiTvxLT3J5f/zQD/GmD/+47Ru5MC+z1ljaghSLhdFZFLXCIYt/qNUQMFML2i3zAn/33w/Sd7/P/AvX9l0H4xIgAAAABJRU5ErkJggg=='
 APP = os.path.join(os.environ.get('APPDATA') or os.path.dirname(os.path.abspath(__file__)), 'EnrollSync')
@@ -89,6 +89,9 @@ if not cfg.get('machines'):                                                   # 
         on = bool(r.get('ip')) if m['name'].startswith('IN') else r.get('on', True)
         ms.append({'name': m['name'], 'ip': r.get('ip', ''), 'on': on})
     cfg['machines'] = ms
+if not cfg.get('dc_users'):                                                    # Decibel login users (max 5): slot 1 = the saved login, it is the Admin
+    cfg['dc_users'] = [{'id': cfg.get('dc_user', ''), 'pw': cfg.get('dc_pass', ''), 'active': True, 'wh': True, 'lb': True}] + [{'id': '', 'pw': '', 'active': True, 'wh': True, 'lb': True} for _ in range(4)]
+    cfg['dc_admin'], cfg['dc_use'] = 0, 0
 for _m in cfg['machines']: _m.setdefault('logs', bool(_m.get('on', True)))      # older settings: the punch logs follow the old tick
 
 
@@ -1257,11 +1260,12 @@ def _walk(w):
 
 
 def apply_lock():
-    try: free = {str(mt_box), str(mt_n), str(mt_save), str(dash_on)}                                                               # the report date filters only choose what to look at
+    try: free = {str(mt_box), str(mt_n), str(mt_save), str(dash_on), str(src_show), str(src_login)}                                                               # the report date filters only choose what to look at
     except NameError: free = set()
     st = ['!disabled'] if EDIT['on'] else ['disabled']
     for w in _walk(root):
         if isinstance(w, ttk.Combobox): continue
+        if str(w) in globals().get('ADMIN_W', ()): continue                                              # Login users table: only the Admin unlocks it
         if isinstance(w, ttk.Entry) and str(w.cget('textvariable')) in free: continue
         if isinstance(w, ttk.Checkbutton) and str(w.cget('variable')) in free: continue                     # Mail Test options are not settings
         if isinstance(w, (ttk.Entry, ttk.Checkbutton)) or (isinstance(w, ttk.Button) and str(w.cget('text')) in LOCK_BTNS): w.state(st)
@@ -1284,7 +1288,7 @@ def _activity(e):
     try:
         w = e.widget
         if EDIT['on']: EDIT['until'] = time.time() + EDIT_SECS
-        elif e.type == tk.EventType.ButtonPress and isinstance(w, (ttk.Entry, ttk.Checkbutton, ttk.Button)) and not isinstance(w, ttk.Combobox) and w.winfo_toplevel() in (root, globals().get('data_win')) and w.instate(['disabled']): unlock_ui()
+        elif e.type == tk.EventType.ButtonPress and isinstance(w, (ttk.Entry, ttk.Checkbutton, ttk.Button)) and not isinstance(w, ttk.Combobox) and w.winfo_toplevel() in (root, globals().get('data_win')) and str(w) not in globals().get('ADMIN_W', ()) and w.instate(['disabled']): unlock_ui()
     except Exception: pass
 
 
@@ -1318,7 +1322,7 @@ tk.Frame(root, bg=PRIMARY, height=4).pack(fill='x')
 nb = ttk.Notebook(root); nb.pack(fill='both', expand=True, padx=8, pady=(4, 4))
 tab_dash, tab_data, tab_mt, tab_conn, tab_rep, tab_mail = (tk.Frame(nb, bg=BG) for _ in range(6))
 # visible tabs: Dashboard + Verification Reports. Login opens as its own window (button on the Dashboard). Mail Test / Connectivity / Email frames are NOT added to the notebook (hidden).
-for t, n in ((tab_dash, 'Dashboard'), (tab_rep, 'Verification Reports')): nb.add(t, text=n)
+for t, n in ((tab_dash, 'Dashboard'), (tab_rep, 'Sourcing')): nb.add(t, text=n)
 TAB = {'cur': nb.select() or nb.tabs()[0]}
 
 
@@ -1674,8 +1678,105 @@ mt_run.config(command=run_mail_test); mt_poll()
 
 # ================================================================ Verification Reports tab: Employee list + Work Hour + Leave Balance reports with an automatic timer, then punch logs
 REP_DIR_DEFAULT = os.path.join(APP, 'Reports')
-v1o, v1 = make_card(br, 'Verification reports  (Decibel links)'); v1o.pack(fill='x', padx=12, pady=(10, 6))
-note(v1, 'Three reports: Employee list, Work Hour (WH) and Leave Balance (LB). The tool logs in to Decibel with the User ID / Password of the Login window (button on the Dashboard), opens each link and updates the data. '
+# ---- two checkboxes on top: "Login" and "Verification reports". Ticked = that portion is shown, not ticked = hidden
+src_top = tk.Frame(br, bg=BG); src_top.pack(fill='x', padx=12, pady=(10, 0))
+src_login, src_show = tk.BooleanVar(value=False), tk.BooleanVar(value=False)
+ttk.Checkbutton(src_top, text='Login', variable=src_login, style='Card.TCheckbutton', command=lambda: src_layout()).pack(side='left', padx=(0, 26))
+ttk.Checkbutton(src_top, text='Verification reports', variable=src_show, style='Card.TCheckbutton', command=lambda: src_layout()).pack(side='left')
+l1o, l1 = make_card(br, 'Decibel Login  (up to 5 users, 1 Admin)')                # shown only while "Login" is ticked
+v1o, v1 = make_card(br, 'Verification reports  (Decibel links)')                   # shown only while "Verification reports" is ticked
+
+
+def src_layout():
+    prev = src_top
+    for on, card in ((src_login.get(), l1o), (src_show.get(), v1o)):
+        card.pack_forget()
+        if on: card.pack(fill='x', padx=12, pady=(6, 6), after=prev); prev = card
+
+
+# ================================================================ Login section: Decibel users (max 5). One is the Admin: only the Admin (after entering the Admin password) can change users and restrictions.
+login_v = tk.StringVar(value=cfg.get('login_url') or 'https://bpo.mydecibel.com/login.aspx')
+ADMIN_W, DCU = set(), []                                                         # ADMIN_W = widgets the Admin lock controls; DCU = one dict of variables per user slot
+adm_var, use_var = tk.IntVar(value=int(cfg.get('dc_admin', 0))), tk.IntVar(value=int(cfg.get('dc_use', 0)))
+adm_state = tk.StringVar(value='')
+ttk.Style().configure('Card.TRadiobutton', background='white', foreground=INK, font=FN, focuscolor='white')
+ttk.Style().map('Card.TRadiobutton', background=[('active', 'white')])
+note(l1, 'Enter the Decibel User ID / Password of up to 5 users. The Admin controls everybody: only the Admin can add / change users and set the restrictions '
+         '(Active, Work Hour, Leave Balance). "Use" = the login the program uses for the downloads. Press "Admin unlock" and type the Admin password to change anything.').pack(anchor='w', pady=(0, 8))
+_lr = tk.Frame(l1, bg='white'); _lr.pack(fill='x', pady=(0, 8))
+lbl(_lr, 'Login link', fg=INK, font=FB, width=10, anchor='w').pack(side='left'); _le = ttk.Entry(_lr, textvariable=login_v); _le.pack(side='left', fill='x', expand=True); ADMIN_W.add(str(_le))
+_g = tk.Frame(l1, bg='white'); _g.pack(fill='x')
+for _c, _t in enumerate(('#', 'User ID', 'Password', 'Admin', 'Use', 'Active', 'Work Hour', 'Leave Balance')):
+    tk.Label(_g, text=_t, font=FB, fg=INK, bg='white').grid(row=0, column=_c, padx=6, pady=(0, 4), sticky='w')
+for _i in range(5):
+    _u = cfg['dc_users'][_i] if _i < len(cfg['dc_users']) else {'id': '', 'pw': '', 'active': True, 'wh': True, 'lb': True}
+    d = {'id': tk.StringVar(value=_u.get('id', '')), 'pw': tk.StringVar(value=_u.get('pw', '')), 'active': tk.BooleanVar(value=bool(_u.get('active', True))),
+         'wh': tk.BooleanVar(value=bool(_u.get('wh', True))), 'lb': tk.BooleanVar(value=bool(_u.get('lb', True)))}
+    DCU.append(d)
+    tk.Label(_g, text=str(_i + 1), font=FN, fg=MUTED, bg='white').grid(row=_i + 1, column=0, padx=6, pady=3)
+    _w = [ttk.Entry(_g, textvariable=d['id'], width=22), ttk.Entry(_g, textvariable=d['pw'], width=22, show='*'),
+          ttk.Radiobutton(_g, variable=adm_var, value=_i, style='Card.TRadiobutton'), ttk.Radiobutton(_g, variable=use_var, value=_i, style='Card.TRadiobutton'),
+          ttk.Checkbutton(_g, variable=d['active'], style='Card.TCheckbutton'), ttk.Checkbutton(_g, variable=d['wh'], style='Card.TCheckbutton'), ttk.Checkbutton(_g, variable=d['lb'], style='Card.TCheckbutton')]
+    for _c, _x in enumerate(_w, 1): _x.grid(row=_i + 1, column=_c, padx=6, pady=3, sticky='w'); ADMIN_W.add(str(_x))
+    d['w'] = _w
+_ADM = {'open': False}
+
+
+def admin_apply():
+    """Locked = nothing can be typed or ticked. Unlocked = the Admin can edit all rows."""
+    on = _ADM['open']
+    for d in DCU:
+        for j, x in enumerate(d['w']):
+            if j < 2: x.state(['!readonly'] if on else ['readonly'])
+            else: x.state(['!disabled'] if on else ['disabled'])
+    _le.state(['!readonly'] if on else ['readonly'])
+    adm_state.set('Unlocked by the Admin - change the users, then press Save' if on else 'Locked - press Admin unlock to change anything')
+    adm_btn.config(text='Lock' if on else 'Admin unlock')
+
+
+def admin_toggle():
+    if _ADM['open']: _ADM['open'] = False; admin_apply(); return
+    a = cfg['dc_users'][int(cfg.get('dc_admin', 0))] if cfg.get('dc_users') else {}
+    if a.get('pw'):                                                              # no Admin password yet = first set-up, nothing is asked
+        pw = simpledialog.askstring('Admin', 'Enter the Admin password', show='*', parent=root)
+        if pw is None: return
+        if pw != a['pw']: messagebox.showerror('Admin', 'Wrong Admin password'); return
+    _ADM['open'] = True; admin_apply()
+
+
+def users_save():
+    if not _ADM['open']: messagebox.showinfo('Login', 'Press "Admin unlock" first - only the Admin can change the users.'); return
+    users = [{'id': d['id'].get().strip(), 'pw': d['pw'].get(), 'active': d['active'].get(), 'wh': d['wh'].get(), 'lb': d['lb'].get()} for d in DCU]
+    ad, us = adm_var.get(), use_var.get()
+    if not users[ad]['id'] or not users[ad]['pw']: messagebox.showerror('Login', 'The Admin needs a User ID and a Password.'); return
+    if not users[us]['id'] or not users[us]['pw'] or not users[us]['active']: messagebox.showerror('Login', 'The user marked "Use" needs a User ID, a Password and must be Active.'); return
+    ids = [u['id'].lower() for u in users if u['id']]
+    if len(ids) != len(set(ids)): messagebox.showerror('Login', 'Two users have the same User ID.'); return
+    users[ad].update(active=True, wh=True, lb=True); DCU[ad]['active'].set(True); DCU[ad]['wh'].set(True); DCU[ad]['lb'].set(True)       # the Admin is never restricted
+    cfg['dc_users'], cfg['dc_admin'], cfg['dc_use'], cfg['login_url'] = users, ad, us, login_v.get().strip() or 'https://bpo.mydecibel.com/login.aspx'
+    dc_user.set(users[us]['id']); dc_pass.set(users[us]['pw'])                  # the working login of all downloads
+    if save(): log(f'Login users saved: {sum(1 for u in users if u["id"])} user(s), Admin = {users[ad]["id"]}, in use = {users[us]["id"]}')
+    LIST['refused'] = None; _ADM['open'] = False; admin_apply()
+
+
+def dc_allowed(kind):
+    """'' when the login in use may download this report, otherwise the reason (restriction of the Admin)."""
+    try: u = cfg['dc_users'][int(cfg.get('dc_use', 0))]
+    except Exception: return ''
+    if not u.get('id') or u.get('id') != cfg.get('dc_user'): return ''
+    if not u.get('active', True): return f'the login {u["id"]} is switched off by the Admin'
+    if kind in ('WH', 'LB') and not u.get('wh' if kind == 'WH' else 'lb', True): return f'the login {u["id"]} is not allowed to download the {"Work Hour" if kind == "WH" else "Leave Balance"} report (Admin restriction)'
+    return ''
+
+
+_ab = tk.Frame(l1, bg='white'); _ab.pack(fill='x', pady=(10, 0))
+adm_btn = ttk.Button(_ab, text='Admin unlock', command=admin_toggle); adm_btn.pack(side='left')
+ttk.Button(_ab, text='Save', style='Primary.TButton', command=users_save).pack(side='left', padx=8)
+tk.Label(_ab, textvariable=adm_state, bg='white', fg=MUTED, font=('Segoe UI', 9)).pack(side='left', padx=8)
+admin_apply()
+
+
+note(v1, 'Two reports: Work Hour (WH) and Leave Balance (LB). The tool logs in to Decibel with the User ID / Password of the Login section of this tab, opens each link and updates the data. '
          'WH and LB are downloaded the same way as in the Slip Kiosk and saved as "WH Report" / "LB Report" in the reports folder (the old file is replaced). Any other Excel / CSV link or a file path also works.').pack(anchor='w', pady=(0, 8))
 vstat = {'EMP': tk.StringVar(value=''), 'WH': tk.StringVar(value=''), 'LB': tk.StringVar(value='')}
 REP_LOCK = threading.Lock()                                                      # the three reports run one after another, never at the same time
@@ -2052,13 +2153,15 @@ def run_report(kind, manual=False, ses=None):
             if not cfg['list_url'].strip(): msg = 'No link'
             else: good = refresh_list(cfg, manual=manual); msg = f'{datetime.now():%d %b %H:%M}  {LIST["result"]}'
         else:
+            _deny = dc_allowed(kind)
+            if _deny: raise PermissionError(_deny)
             url = ((cfg.get('wh_url') if kind == 'WH' else cfg.get('lb_url')) or '').strip()
             if not url: msg = 'No link'
             elif not manual and LIST.get('refused') == who:
                 msg = 'Skipped: this login was refused. Correct it, then press the Download button.'
             else:
                 if re.match(r'https?://', url, re.I) and 'originateat' in url.lower():
-                    if not all(who): raise ValueError('enter the Decibel User ID and Password in the Login window')
+                    if not all(who): raise ValueError('enter the Decibel User ID and Password in the Login section (Sourcing tab)')
                     if ses is None: ses = DcSession(*who)
                     ses.timeout = 300
                     raw, ext, period = download_kiosk_report(kind, url, ses)
@@ -2101,34 +2204,18 @@ def run_all_now():
     if save(): threading.Thread(target=run_all_reports, args=(True,), daemon=True).start()
 
 
-for _lbl, _k, _var in (('Employee list link', 'EMP', list_url), ('Work Hour report link', 'WH', wh_url), ('Leave Balance report link', 'LB', lb_url)):
+for _lbl, _k, _var in (('Work Hour report link', 'WH', wh_url), ('Leave Balance report link', 'LB', lb_url)):
     _r = tk.Frame(v1, bg='white'); _r.pack(fill='x', pady=3)
     lbl(_r, _lbl, fg=INK, font=FB, width=24, anchor='w').pack(side='left'); ttk.Entry(_r, textvariable=_var).pack(side='left', fill='x', expand=True)
     ttk.Button(_r, text='Download ' + {'EMP': 'list', 'WH': 'WH', 'LB': 'LB'}[_k], style='Primary.TButton', command=lambda k=_k: download_vreport(k)).pack(side='left', padx=(8, 0))
     tk.Label(v1, textvariable=vstat[_k], bg='white', fg=MUTED, font=('Segoe UI', 9), wraplength=900, justify='left').pack(anchor='w', padx=(190, 0))
-_fr = tk.Frame(v1, bg='white'); _fr.pack(fill='x', pady=(8, 0))
-lbl(_fr, 'Reports folder', fg=INK, font=FB, width=24, anchor='w').pack(side='left'); ttk.Entry(_fr, textvariable=rep_dir).pack(side='left', fill='x', expand=True)
-
-
-def pick_rep_dir():
-    d = filedialog.askdirectory(initialdir=rep_dir.get() or REP_DIR_DEFAULT)
-    if d: rep_dir.set(d.replace('/', os.sep)); save()
-
-
-def open_rep_dir():
-    try: os.startfile(rep_folder())
-    except Exception: messagebox.showinfo('Reports folder', rep_folder())
-
-
-ttk.Button(_fr, text='Browse', command=pick_rep_dir).pack(side='left', padx=(8, 0)); ttk.Button(_fr, text='Open folder', command=open_rep_dir).pack(side='left', padx=(8, 0))
-note(v1, 'Empty folder = the EnrollSync settings folder \\Reports.').pack(anchor='w', pady=(4, 0))
 
 # ---- automatic timer: all three reports
 t1o, t1 = make_card(br, 'Automatic update  (timer)'); t1o.pack(fill='x', padx=12, pady=6)
 _tr = tk.Frame(t1, bg='white'); _tr.pack(fill='x')
-ttk.Checkbutton(_tr, text='Run all 3 reports automatically every', variable=rep_auto, style='Card.TCheckbutton').pack(side='left')
+ttk.Checkbutton(_tr, text='Run reports automatically every', variable=rep_auto, style='Card.TCheckbutton').pack(side='left')
 ttk.Entry(_tr, textvariable=rep_min, width=6, justify='center').pack(side='left', padx=8); lbl(_tr, 'minutes').pack(side='left', padx=(0, 18))
-ttk.Button(_tr, text='Save', command=save).pack(side='left'); ttk.Button(_tr, text='Run all 3 reports now', style='Primary.TButton', command=run_all_now).pack(side='left', padx=8)
+ttk.Button(_tr, text='Save', command=save).pack(side='left'); ttk.Button(_tr, text='Run reports now', style='Primary.TButton', command=run_all_now).pack(side='left', padx=8)
 rep_timer_txt = tk.StringVar(value='')
 tk.Label(t1, textvariable=rep_timer_txt, bg='white', fg=INK, font=FN).pack(anchor='w', pady=(8, 0))
 
@@ -2185,7 +2272,8 @@ dstyle.map('Dash.Treeview', background=[('selected', '#dbe8fb')], foreground=[('
 dash_sub = tk.StringVar(value='')
 
 # ---- top bar
-dh = tk.Frame(tab_dash, bg=BG); dh.pack(fill='x', padx=12, pady=(10, 2))
+dash_hold = tk.Frame(root, bg=BG)                                   # hidden holder: the Dashboard tab is empty, the old widgets live here unseen
+dh = tk.Frame(dash_hold, bg=BG); dh.pack(fill='x', padx=12, pady=(10, 2))
 dh_l = tk.Frame(dh, bg=BG); dh_l.pack(side='left')
 tk.Label(dh_l, text='Live Mail Dashboard', font=('Segoe UI', 14, 'bold'), fg=INK, bg=BG).pack(anchor='w')
 tk.Label(dh_l, textvariable=dash_sub, font=('Segoe UI', 9), fg=MUTED, bg=BG).pack(anchor='w')
@@ -2196,14 +2284,14 @@ ttk.Checkbutton(dh_r, text='Live', variable=dash_on, style='Card.TCheckbutton', 
 ttk.Button(dh_r, text='Login', style='DashP.TButton', command=lambda: open_login()).pack(side='right', padx=(0, 18))
 
 # ---- settings strip
-dc = tk.Frame(tab_dash, bg=BG); dc.pack(fill='x', padx=12, pady=(2, 4))
+dc = tk.Frame(dash_hold, bg=BG); dc.pack(fill='x', padx=12, pady=(2, 4))
 for _t, _v, _w in (('Mailbox', dash_box, 30), ('Refresh every (sec)', dash_sec, 6), ('Look back (days)', dash_days, 5)):
     tk.Label(dc, text=_t, font=FN, fg=MUTED, bg=BG).pack(side='left', padx=(0, 6)); ttk.Entry(dc, textvariable=_v, width=_w, justify='center' if _w < 10 else 'left').pack(side='left', padx=(0, 16))
 ttk.Button(dc, style='Dash.TButton', text='Save', command=lambda: save()).pack(side='left')
 ttk.Button(dc, style='Dash.TButton', text='Test effect', command=lambda: dash_test_fx()).pack(side='right')
 
 # ---- body: left = Unread Mails, right = 3 module boxes + Email Replies box
-dbody = tk.Frame(tab_dash, bg=BG); dbody.pack(fill='both', expand=True, padx=12, pady=(4, 10))
+dbody = tk.Frame(dash_hold, bg=BG); dbody.pack(fill='both', expand=True, padx=12, pady=(4, 10))
 dbody.columnconfigure(0, weight=2, uniform='dash'); dbody.columnconfigure(1, weight=3, uniform='dash'); dbody.rowconfigure(0, weight=1)
 
 dleft = tk.Frame(dbody, bg='white', highlightthickness=2, highlightbackground=INK, highlightcolor=INK); dleft.grid(row=0, column=0, sticky='nsew')
@@ -2590,8 +2678,8 @@ def lu_post(rows, url=None, manual=True):
     """The LeaveUplift page itself: log in, Client = Service Tyres, paste the rows into the box, press Post -> (ok, page message).
     ok = True (page says success) / False (page says error) / None (the page gave no clear answer - look at last_leaveuplift.html)."""
     url, who = url or LU_URL, (cfg.get('dc_user', ''), cfg.get('dc_pass', ''))
-    if not all(who): raise ValueError('enter the Decibel User ID and Password in the Login window')
-    if not manual and LIST.get('refused') == who: raise LoginFailed('this Decibel login was refused earlier - correct it in the Login window (a wrong password is not sent again)')
+    if not all(who): raise ValueError('enter the Decibel User ID and Password in the Login section (Sourcing tab)')
+    if not manual and LIST.get('refused') == who: raise LoginFailed('this Decibel login was refused earlier - correct it in the Login section (Sourcing tab) (a wrong password is not sent again)')
     ses = DcSession(*who); ses.timeout = 180
     has_login = lambda: _dc_has_login(ses.page, ses.url)
 
@@ -2845,8 +2933,8 @@ def ld_lookup(ses, emp_id, leave_type, month, url=None):
 def ld_run(items, manual=True):
     """items = [(employee ID, leave type or '', first day of a month)] -> [((emp, type, month), rows, note)] with ONE login for all of them."""
     who = (cfg.get('dc_user', ''), cfg.get('dc_pass', ''))
-    if not all(who): raise ValueError('enter the Decibel User ID and Password in the Login window')
-    if not manual and LIST.get('refused') == who: raise LoginFailed('this Decibel login was refused earlier - correct it in the Login window')
+    if not all(who): raise ValueError('enter the Decibel User ID and Password in the Login section (Sourcing tab)')
+    if not manual and LIST.get('refused') == who: raise LoginFailed('this Decibel login was refused earlier - correct it in the Login section (Sourcing tab)')
     ses = DcSession(*who); ses.timeout = 180; out = []
     for emp, lt, mo in items:
         try: rows, note = ld_lookup(ses, emp, lt, mo)
@@ -2976,7 +3064,7 @@ def ld_manual():
     threading.Thread(target=work, daemon=True).start(); log(f'Leave Deletion: looking up {emp.strip()} ...')
 
 
-dc2 = tk.Frame(tab_dash, bg=BG); dc2.pack(fill='x', padx=12, pady=(0, 4), after=dc)
+dc2 = tk.Frame(dash_hold, bg=BG); dc2.pack(fill='x', padx=12, pady=(0, 4), after=dc)
 ttk.Button(dc2, style='Dash.TButton', text='Deletion: look up Emp ID', command=ld_manual).pack(side='left')
 ttk.Button(dc2, style='Dash.TButton', text='Deletion: check selected mail', command=ld_check_selected).pack(side='left', padx=(10, 0))
 
@@ -3171,8 +3259,8 @@ def ru_log(subj, fname, ok, msg):
 def ru_upload(files, manual=True):
     """files = [(file name, bytes)] -> [(file name, ok, page message)]. Every file is uploaded once (Upload File pressed once per file)."""
     who = (cfg.get('dc_user', ''), cfg.get('dc_pass', ''))
-    if not all(who): raise ValueError('enter the Decibel User ID and Password in the Login window')
-    if not manual and LIST.get('refused') == who: raise LoginFailed('this Decibel login was refused earlier - correct it in the Login window')
+    if not all(who): raise ValueError('enter the Decibel User ID and Password in the Login section (Sourcing tab)')
+    if not manual and LIST.get('refused') == who: raise LoginFailed('this Decibel login was refused earlier - correct it in the Login section (Sourcing tab)')
     ses = DcSession(*who); ses.timeout = 300
     has_login = lambda: _dc_has_login(ses.page, ses.url)
 
@@ -3435,7 +3523,7 @@ def poll():
 root.protocol('WM_DELETE_WINDOW', lambda: (root.iconify(), log('The window cannot be closed - it was minimized. To exit use the Exit button (password).')))
 if ask_password('Enter the password to open the program', login=True):
     root.deiconify(); set_lock(True)
-    for _fn in (status_loop, mail_loop, reports_loop, dash_loop): threading.Thread(target=_fn, daemon=True).start()
+    for _fn in (status_loop, mail_loop, reports_loop): threading.Thread(target=_fn, daemon=True).start()
     load_cached_list()
     poll(); root.mainloop()
 else:
