@@ -3412,12 +3412,13 @@ def lp_lu_row(avc):
     The 7 required ones are always filled: EmpIndex (LB report), EmpID, LeaveType (code), FromDate, ToDate, TotalDays, Remarks."""
     d = lp_date(avc[1]); fmt = cfg.get('lu_date_fmt') or '%d-%b-%Y'; uid = (cfg.get('lu_userid') or cfg.get('dc_user') or '').strip()
     if d is None: return None
-    if lp_is_cp(avc[2]): lt = cfg.get('lu_cpl_type') or 'CPL'
+    if lp_is_cp(avc[2]): c_ = str(cfg.get('lu_cpl_type') or '').strip(); lt = '9' if c_.upper() in ('', 'CPL') else c_          # Decibel wants the leave-type CODE (9 = Compensatory Leave), not the word CPL
     else: code = lp_ltype(avc[2])[0]; lt = code or avc[2]                                      # 1 / 2 / 3 / 5 ... as in the template
     lt = (cfg.get('lu_type_map') or {}).get(str(lt).lower(), lt)
     idx = LP_IDX.get(norm(avc[0]), ''); rem = str(avc[3] or '').strip() or 'Leave'
     if not idx: return None
-    return [idx, avc[0], lt, d.strftime(fmt), d.strftime(fmt), '1', rem, '', '', '', uid]
+    ds = d.strftime('%m/%d/%Y')                                                                 # the Leave Uplifter box takes exactly 7 columns, dates month-first: EmpIndex, EmpID, LeaveType, FromDate, ToDate, TotalDays, Remarks
+    return [idx, avc[0], lt, ds, ds, '1', rem]
 
 
 def lp_stage3(rows):
@@ -3429,14 +3430,15 @@ def lp_stage3(rows):
     LP_Q.put(('posted', ok, msg))
     if ok is False: return
     try:
-        with LD_LOCK: res = ld_run(ld_items(rows), manual=True)
+        ln = lambda t: LP_TYPES.get(str(t).strip(), t)                                                 # code 9 -> 'Compensatory Leave' (name shown in the Decibel Leave Type list)
+        with LD_LOCK: res = ld_run(ld_items([[*r[:2], ln(r[2]), lp_date(r[3]), lp_date(r[4]), *r[5:]] for r in rows]), manual=True)
     except Exception as e: LP_Q.put(('verified', None, str(e))); return
     out = []
     for r in rows:
         d1 = d2 = lp_date(r[3]) or parse_date(r[3]); found, note = False, ''
         if d1 is None: out.append((False, 'Date is not readable')); continue
         for (emp, lt, _mo), grid, nt in res:
-            if emp != r[1] or lt != r[2]: continue
+            if emp != r[1] or lt != LP_TYPES.get(str(r[2]).strip(), r[2]): continue
             note = nt or note
             if any(d1 <= d <= d2 for g in grid[1:] for d in ld_dates(' '.join(str(c) for c in g if c))): found = True
         out.append((found, '' if found else (note or 'Leave not found in Decibel after posting')))
@@ -3638,7 +3640,8 @@ def lp4_add_posted(r, why):
     """A row that PASSED the verification but failed afterwards (posting / Decibel check): keep the verification data + the leave NAME in the rejection list."""
     d = lp_date(r[3]); code, name = lp_ltype('9' if str(r[2]).upper() == (cfg.get('lu_cpl_type') or 'CPL').upper() else r[2])
     wh, bal = LP_VINFO.get((norm(r[1]), d, code or r[2]), ('', ''))
-    lp4_add(r[1], r[3], r[4], name or r[2], why, wh, bal)
+    fd = lambda v: (lp_date(v).strftime('%d-%b-%Y') if lp_date(v) else v)
+    lp4_add(r[1], fd(r[3]), fd(r[4]), name or r[2], why, wh, bal)
 
 
 def lp_save_box(box):
@@ -3808,7 +3811,7 @@ def lp_post_rows(avc_rows):
     for a in avc_rows:
         r = lp_lu_row(a)
         if r is None: lp4_add(a[0], a[1], a[1], a[2], 'Date is not readable or EmpIndex missing'); continue
-        rows.append(r); LP_STATE['jobs'].append({'r': r, 'i3': LP3.add([r[1], r[3], r[4], r[2], 'Posting ...'])})
+        rows.append(r); LP_STATE['jobs'].append({'r': r, 'i3': LP3.add([r[1], lp_date(r[3]).strftime('%d-%b-%Y'), lp_date(r[4]).strftime('%d-%b-%Y'), 'CPL' if r[2] == '9' else r[2], 'Posting ...'])})
     if not rows: LP_STATE['busy'] = False; lp_say('Done - nothing to post to the Leave Uplifter.', INK); return
     lp_say(f'Posting {len(rows)} verified row(s) to the Leave Uplifter ...'); threading.Thread(target=lp_stage3, args=(rows,), daemon=True).start()
 
