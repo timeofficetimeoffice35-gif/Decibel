@@ -3199,7 +3199,6 @@ class LPBox(tk.Frame):
 lp_in = scroll_tab(tab_dash)
 lp_hd = tk.Frame(lp_in, bg=BG); lp_hd.pack(fill='x', padx=14, pady=(12, 0))
 tk.Label(lp_hd, text='Leave Posting Dashboard', font=('Segoe UI', 14, 'bold'), fg=INK, bg=BG).pack(side='left')
-ttk.Button(lp_hd, text='Login', command=lambda: open_login()).pack(side='right')
 lp_bar = tk.Frame(lp_in, bg=BG); lp_bar.pack(fill='x', padx=14, pady=(10, 4))
 lp_status = tk.Label(lp_in, text='Step 1: Download Template, fill it, then Choose File.', font=('Segoe UI', 9), fg=MUTED, bg=BG, anchor='w', justify='left', wraplength=1000)
 lp_file = tk.Label(lp_bar, text='No file chosen', font=('Segoe UI', 9), fg=MUTED, bg=BG)
@@ -3223,7 +3222,7 @@ lp_status.pack(fill='x', padx=14, pady=(0, 4))
 tk.Frame(lp_in, bg=LINE, height=1).pack(fill='x', padx=14, pady=(2, 6))
 lp_grid = tk.Frame(lp_in, bg=BG); lp_grid.pack(fill='both', expand=True, padx=8, pady=(0, 12))
 for _i in (0, 1): lp_grid.columnconfigure(_i, weight=1, uniform='lp')
-_LW = [86, 88, 88, 46]
+_LW = [104, 88, 88, 46]
 LP1 = LPBox(lp_grid, 'CPL Balance', 'Employees who have CPL balance. They are selected and posted automatically; the progress file downloads from here.', GREEN, ['Employee ID', 'From Date', 'To Date', 'Days', 'Status'], _LW + [120], 'CPL_Balance_Progress')
 LP2 = LPBox(lp_grid, 'CPL Rejections', 'Employees whose CPL balance will not be created. The details of every rejection are shown here; the rejection file downloads from here.', ERROR_RED, ['Employee ID', 'From Date', 'To Date', 'Days', 'Reason'], _LW + [190], 'CPL_Rejections')
 LP3 = LPBox(lp_grid, 'Leave Uplifter', 'Successfully posted CPL data comes here. The leave is uplifted after verification.', PRIMARY, ['Employee ID', 'From Date', 'To Date', 'Days', 'Status'], _LW + [120], 'Leave_Uplifter')
