@@ -612,18 +612,40 @@ class DcSession:
         self.op = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self.jar), urllib.request.HTTPSHandler(context=ctx))
         self.op.addheaders = [('User-Agent', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) EnrollSync')]
 
-    def go(self, url, fields=None):
+    @staticmethod
+    def transient(e):
+        """True for a dropped / reset / timed-out connection (WinError 10054, 10053, 10060, RemoteDisconnected, timeout ...) - NOT for certificate or HTTP-status errors."""
+        import http.client
+        r = getattr(e, 'reason', e)
+        if isinstance(r, ssl.SSLCertVerificationError) or 'CERTIFICATE_VERIFY_FAILED' in str(e): return False
+        if isinstance(r, (ConnectionError, socket.timeout, TimeoutError, http.client.RemoteDisconnected, http.client.IncompleteRead, http.client.BadStatusLine)): return True
+        if isinstance(r, (ssl.SSLError, OSError)) and getattr(r, 'winerror', None) in (10053, 10054, 10060, 10061): return True
+        return any(k in str(e) for k in ('10054', '10053', '10060', 'forcibly closed', 'Connection reset', 'Remote end closed', 'timed out', 'EOF occurred'))
+
+    def _open(self, url, data, retry=True):
+        """One request. A dropped connection is retried (new connection, 3 attempts, 2 / 5 s pause) - unless retry=False (used for the final Post: a resend could post twice)."""
+        last = None
+        for attempt in range(3 if retry else 1):
+            if attempt: time.sleep((2, 5)[attempt - 1])
+            try:
+                req = urllib.request.Request(url, data=data, headers={'Connection': 'close'})
+                with self.op.open(req, timeout=self.timeout) as r:
+                    return r.geturl(), r.read(), r.headers
+            except Exception as e:
+                if not self.transient(e): raise
+                last = e
+        raise last
+
+    def go(self, url, fields=None, retry=True):
         """GET (fields=None) or POST; returns (headers, body bytes). Redirects are followed; self.url = final address."""
         data = urllib.parse.urlencode(fields).encode('utf-8') if fields is not None else None
         try:
-            with self.op.open(urllib.request.Request(url, data=data), timeout=self.timeout) as r:
-                self.url, body, hd = r.geturl(), r.read(), r.headers
+            self.url, body, hd = self._open(url, data, retry)
         except Exception as e:
             host = (urllib.parse.urlparse(url).hostname or '').lower()
             if 'CERTIFICATE_VERIFY_FAILED' in str(e) and host.endswith('mydecibel.com') and not self.insecure:
                 self.insecure = True; self._mk(False)                          # certificate chain not verifiable on this PC: retry once for the Decibel host only
-                with self.op.open(urllib.request.Request(url, data=data), timeout=self.timeout) as r:
-                    self.url, body, hd = r.geturl(), r.read(), r.headers
+                self.url, body, hd = self._open(url, data, retry)
             else: raise
         ctype, disp = hd.get('Content-Type', '').lower(), hd.get('Content-Disposition', '').lower()
         if 'text/html' in ctype and 'attachment' not in disp:
@@ -2749,7 +2771,11 @@ def lu_post(rows, url=None, manual=True):
                 and (re.search(r'\bpost\b', ' '.join((e.get('v') or '', e.get('x') or '')).lower()) or (e['n'] or '').lower().endswith('post'))), None)
     if btn is None: dump('Post button not found'); raise ValueError('the Post button was not found on the LeaveUplift page - saved as last_leaveuplift.html')
     before = set(re.split(r'(?<=[.!?])\s+', _dc_plain(ses.page)))
-    ses.go(action, _dc_payload(form, {sn: cv, ta: lu_text(rows), '__EVENTTARGET': '', '__EVENTARGUMENT': ''}, btn['n']))          # Post (pressed once)
+    try: ses.go(action, _dc_payload(form, {sn: cv, ta: lu_text(rows), '__EVENTTARGET': '', '__EVENTARGUMENT': ''}, btn['n']), retry=False)          # Post (pressed once, never resent automatically)
+    except Exception as e:
+        if DcSession.transient(e):                                                     # the connection dropped while / after sending: the server may or may not have saved the rows -> do NOT resend, let the Decibel check decide
+            return None, f'Connection dropped while posting ({e}) - not resent (could double-post); checking in Decibel whether the leaves were saved'
+        raise
     dump(f'{len(rows)} row(s) posted')
     alerts = [htmllib.unescape(m[1]).strip() for m in re.findall(r"alert\(\s*(['\"])(.*?)\1\s*\)", ses.page, re.S)]          # ASP.NET often answers with a JavaScript alert
     new = [s for s in re.split(r'(?<=[.!?])\s+', _dc_plain(ses.page)) if s and s not in before]
