@@ -3105,20 +3105,73 @@ def lp_num(v, default=1.0):
     except ValueError: return default
 
 
+def _lp_xl_styles():
+    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+    thin = Side(style='thin', color='C9D3E0')
+    return dict(head_font=Font(name='Segoe UI', bold=True, color='FFFFFF', size=11), head_fill=PatternFill('solid', fgColor='1565C0'),
+                head_al=Alignment(horizontal='center', vertical='center', wrap_text=True), body_font=Font(name='Segoe UI', size=10),
+                band=PatternFill('solid', fgColor='F2F6FC'), border=Border(left=thin, right=thin, top=thin, bottom=thin),
+                body_al=Alignment(horizontal='left', vertical='center'), Alignment=Alignment, Font=Font, PatternFill=PatternFill)
+
+
 def lp_write_table(path, headers, rows):
-    """.csv -> CSV (with BOM, opens in Excel); anything else -> .xlsx with the blue header of the exe."""
+    """Formatted .xlsx (blue header, borders, banded rows, auto column width, filter, frozen header). A path ending in .csv still writes a plain CSV."""
     if path.lower().endswith('.csv'):
         with open(path, 'w', newline='', encoding='utf-8-sig') as f: w = csv.writer(f); w.writerow(headers); w.writerows(rows)
         return
     import openpyxl
-    from openpyxl.styles import Alignment, Font, PatternFill
-    wb = openpyxl.Workbook(); ws = wb.active; ws.title = 'Data'; ws.append(list(headers))
-    for c in ws[1]: c.font = Font(bold=True, color='FFFFFF'); c.fill = PatternFill('solid', fgColor='1565C0'); c.alignment = Alignment(horizontal='center')
-    for r in rows: ws.append([str(x) for x in r])
+    from openpyxl.utils import get_column_letter
+    S = _lp_xl_styles()
+    wb = openpyxl.Workbook(); ws = wb.active; ws.title = 'Data'; ws.append(list(headers)); ws.row_dimensions[1].height = 24
+    for c in ws[1]: c.font, c.fill, c.alignment, c.border = S['head_font'], S['head_fill'], S['head_al'], S['border']
+    for n, r in enumerate(rows):
+        ws.append([str(x) for x in r])
+        for c in ws[n + 2]:
+            c.font, c.border, c.alignment = S['body_font'], S['border'], S['body_al']
+            if n % 2: c.fill = S['band']
     for i, h in enumerate(headers, 1):
-        w = max([len(str(h))] + [len(str(r[i - 1])) for r in rows if i - 1 < len(r)]) + 3
-        ws.column_dimensions[ws.cell(row=1, column=i).column_letter].width = min(max(w, 12), 60)
-    ws.freeze_panes = 'A2'; wb.save(path)
+        w = max([len(str(h))] + [len(str(r[i - 1])) for r in rows if i - 1 < len(r)]) + 4
+        ws.column_dimensions[get_column_letter(i)].width = min(max(w, 14), 60)
+    ws.freeze_panes = 'A2'
+    if rows: ws.auto_filter.ref = f'A1:{get_column_letter(len(headers))}{len(rows) + 1}'
+    ws.sheet_view.showGridLines = False; ws.page_setup.orientation = 'landscape'; ws.page_setup.fitToWidth = 1; ws.sheet_properties.pageSetUpPr.fitToPage = True; ws.page_setup.fitToHeight = 0
+    wb.save(path)
+
+
+def lp_write_template(path):
+    """The CP Balance template as a formatted Excel file: sheet 1 'Template' (header on row 1 + 500 ready-formatted empty rows, this is what the app reads),
+    sheet 2 'Instructions' (how to fill it + an example). No sample rows in sheet 1, so nothing fake can be posted by mistake."""
+    import openpyxl
+    from openpyxl.utils import get_column_letter
+    S = _lp_xl_styles(); Al, Fo, Pf = S['Alignment'], S['Font'], S['PatternFill']
+    wb = openpyxl.Workbook(); ws = wb.active; ws.title = 'Template'; ws.append(list(LP_TEMPLATE)); ws.row_dimensions[1].height = 28
+    for c in ws[1]: c.font, c.fill, c.alignment, c.border = S['head_font'], S['head_fill'], S['head_al'], S['border']
+    fmts = ['@', '@', 'DD-MMM-YYYY', 'DD-MMM-YYYY']                                                   # Emp ID / Leave Type stay text (no 404473 -> 4.04E+05); dates show as 01-Dec-2026
+    for n in range(2, 502):
+        for k, c in enumerate(ws[n][:4]):
+            c.number_format = fmts[k]; c.font, c.border = S['body_font'], S['border']; c.alignment = Al(horizontal='center' if k < 2 else 'left', vertical='center')
+            if n % 2: c.fill = S['band']
+    for i, w in enumerate((16, 16, 20, 26), 1): ws.column_dimensions[get_column_letter(i)].width = w
+    ws.freeze_panes = 'A2'; ws.auto_filter.ref = 'A1:D501'; ws.sheet_view.showGridLines = False
+    ws2 = wb.create_sheet('Instructions'); ws2.sheet_view.showGridLines = False
+    ws2.column_dimensions['A'].width = 22; ws2.column_dimensions['B'].width = 70
+    ws2['A1'] = 'CP Balance Template - how to fill'; ws2['A1'].font = Fo(name='Segoe UI', size=14, bold=True, color='1565C0'); ws2.merge_cells('A1:B1')
+    guide = [('Emp ID', 'Employee ID, e.g. 404473 (required).'),
+             ('Leave Type', 'CPL / CP / 9 / Compensatory = CPL balance. Any other leave type is sent to Leave Uplifter as it is (required).'),
+             ('Leave Date', 'The date the leave is taken, e.g. 01-Dec-2026 (day-Mon-year is the safest).'),
+             ('OT Date/Remarks', 'The OT date the CPL is earned for, e.g. 28-Nov-2026 (or a remark).')]
+    for r, (k, v) in enumerate(guide, 3):
+        ws2.cell(r, 1, k).font = Fo(name='Segoe UI', bold=True, size=10); ws2.cell(r, 2, v).font = Fo(name='Segoe UI', size=10); ws2.cell(r, 2).alignment = Al(wrap_text=True, vertical='top')
+        for c in (ws2.cell(r, 1), ws2.cell(r, 2)): c.border = S['border']; c.alignment = Al(wrap_text=True, vertical='center')
+    ws2['A8'] = 'Example (do not copy the header row):'; ws2['A8'].font = Fo(name='Segoe UI', bold=True, size=10); ws2.merge_cells('A8:B8')
+    ex = [LP_TEMPLATE, ['404473', 'CPL', '01-Dec-2026', '28-Nov-2026']]
+    for r, row in enumerate(ex, 9):
+        for k, v in enumerate(row, 1):
+            c = ws2.cell(r, k, v); c.border = S['border']; c.font = S['head_font'] if r == 9 else S['body_font']
+            if r == 9: c.fill, c.alignment = S['head_fill'], S['head_al']
+    ws2['A12'] = 'Fill the rows in the "Template" sheet only, save, then use Choose File in the app.'; ws2['A12'].font = Fo(name='Segoe UI', italic=True, size=9, color='6B6B6B'); ws2.merge_cells('A12:B12')
+    ws2.column_dimensions['C'].width = 20; ws2.column_dimensions['D'].width = 20
+    wb.active = 0; wb.save(path)
 
 
 def lp_date(v):
@@ -3413,7 +3466,7 @@ class LPBox(tk.Frame):
     def download(self):
         rows = self.file_rows(ticked_only=True)
         if not rows: return
-        path = filedialog.asksaveasfilename(parent=root, title='Save Excel file', defaultextension='.xlsx', initialfile=f'{self.stub}_{datetime.now():%Y%m%d_%H%M}.xlsx', filetypes=[('Excel', '*.xlsx'), ('CSV', '*.csv')])
+        path = filedialog.asksaveasfilename(parent=root, title='Save Excel file', defaultextension='.xlsx', initialfile=f'{self.stub}_{datetime.now():%Y%m%d_%H%M}.xlsx', filetypes=[('Excel', '*.xlsx')])
         if not path: return
         try: lp_write_table(path, self.export_cols, rows)
         except Exception as e: messagebox.showerror('Download Excel File', f'The file could not be saved:\n{e}', parent=root); return
@@ -3432,18 +3485,20 @@ def lp_say(text, fg=MUTED): lp_status.config(text=text, fg=fg)
 
 
 def lp_template():
-    path = filedialog.asksaveasfilename(parent=root, title='Save the template', defaultextension='.csv', initialfile='CP_Balance_Template.csv', filetypes=[('CSV', '*.csv'), ('Excel', '*.xlsx')])
+    path = filedialog.asksaveasfilename(parent=root, title='Save the template', defaultextension='.xlsx', initialfile='CP_Balance_Template.xlsx', filetypes=[('Excel', '*.xlsx')])
     if not path: return
-    try: lp_write_table(path, LP_TEMPLATE, [])                                                        # header only (no sample rows, so nothing fake can be posted by mistake)
+    try: lp_write_template(path)
     except Exception as e: messagebox.showerror('Download Template', f'The template could not be saved:\n{e}', parent=root); return
     lp_say(f'Template saved: {path}', GREEN)
+    try: os.startfile(path)
+    except Exception: pass
 
 
 def lp_export_grid():
     """Export to Excel: the CPL Entitlement grid of the last run (text box values incl. the CPL balance fix), like CP_Balance_Table.xls of the bookmarklet."""
     ctx = LP_STATE.get('ctx'); t = lp_grid_table(ctx['page'], ctx['over']) if ctx else None
     if not t or not t[1]: messagebox.showinfo('Export to Excel', 'Table not found - please choose the template file first (the table appears after GET).', parent=root); return
-    path = filedialog.asksaveasfilename(parent=root, title='Save the CPL Entitlement table', defaultextension='.xlsx', initialfile=f'CP_Balance_Table_{datetime.now():%Y%m%d_%H%M}.xlsx', filetypes=[('Excel', '*.xlsx'), ('CSV', '*.csv')])
+    path = filedialog.asksaveasfilename(parent=root, title='Save the CPL Entitlement table', defaultextension='.xlsx', initialfile=f'CP_Balance_Table_{datetime.now():%Y%m%d_%H%M}.xlsx', filetypes=[('Excel', '*.xlsx')])
     if not path: return
     head = t[0] or [f'Col {i + 1}' for i in range(max(len(r) for r in t[1]))]
     try: lp_write_table(path, head, t[1])
@@ -3472,6 +3527,7 @@ def lp_open_out(_e=None):
 
 ttk.Button(lp_bar, text='Download Template', command=lp_template).pack(side='left')
 lp_xl_btn = ttk.Button(lp_bar, text='Export to Excel', command=lp_export_grid); lp_xl_btn.pack(side='left', padx=(10, 0)); lp_xl_btn.state(['disabled'])
+ttk.Button(lp_bar, text='\u21bb Refresh', command=lambda: lp_refresh()).pack(side='left', padx=(10, 0))
 ttk.Checkbutton(lp_bar, text='Auto-post', variable=lu_auto_v, style='Card.TCheckbutton', command=lu_auto_changed).pack(side='left', padx=(18, 0))
 lp_choose_btn = ttk.Button(lp_bar, text='Choose File', style='Primary.TButton', command=lambda: lp_choose()); lp_choose_btn.pack(side='right'); lp_file.pack(side='right', padx=(0, 10))
 lp_status.pack(fill='x', padx=14, pady=(0, 2))
@@ -3486,9 +3542,17 @@ LP4 = LPBox(lp_grid_f, 'Leave Uplifter Rejections', 'Rows rejected during verifi
 for _b, _r, _c in ((LP1, 0, 0), (LP2, 0, 1), (LP3, 1, 0), (LP4, 1, 1)): _b.grid(row=_r, column=_c, sticky='nsew', padx=6, pady=6)
 
 
+def lp_refresh():
+    """Refresh the dashboard page: all four boxes, the file name, the status line and the saved-files line go back to the start (not while a file is being processed)."""
+    if LP_STATE['busy']: messagebox.showinfo('Leave Posting', 'A file is still being processed - please wait until it is finished, then refresh.', parent=root); return
+    for b in (LP1, LP2, LP3, LP4): b.clear()
+    LP_STATE.update(file='', ctx=None, jobs=[], out=''); lp_xl_btn.state(['disabled']); lp_out.config(text='', cursor=''); lp_file.config(text='No file chosen', fg=MUTED)
+    lp_say('Page refreshed. Step 1: Download Template, fill it, then Choose File.')
+
+
 def lp_choose():
     if LP_STATE['busy']: messagebox.showinfo('Leave Posting', 'The last file is still being processed - please wait.', parent=root); return
-    path = filedialog.askopenfilename(parent=root, title='Choose the filled template', filetypes=[('Excel / CSV', '*.xlsx *.xls *.xlsm *.csv'), ('All files', '*.*')])
+    path = filedialog.askopenfilename(parent=root, title='Choose the filled template', filetypes=[('Excel', '*.xlsx *.xls *.xlsm'), ('Excel / CSV', '*.xlsx *.xls *.xlsm *.csv'), ('All files', '*.*')])
     if not path: return
     for b in (LP1, LP2, LP3, LP4): b.clear()
     LP_STATE.update(busy=True, file=os.path.basename(path), ctx=None, jobs=[]); lp_xl_btn.state(['disabled']); lp_out.config(text='', cursor=''); lp_file.config(text=LP_STATE['file'], fg=INK); lp_say('Logging in to Decibel and reading the CPL Entitlement list ...')
