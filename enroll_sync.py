@@ -3523,6 +3523,9 @@ def lp_load_lb():
     return out, 'LB columns used: ' + (', '.join(used) or 'none recognised')
 
 
+LP_VINFO = {}                                                                  # (emp, date, leave type) -> (WH remark, balance text) of every row that PASSED the verification
+
+
 def lp_verify_rows(avc_rows, wh, hist, lb, rng, lberr=''):
     """The Smart Uploader rules. avc_rows = [Emp ID, MM/DD/YYYY, Leave Type, Remarks] -> (ok rows, [{'a', 'wh', 'bal', 'why'}]).
     Order: record -> status (Absent / Fullday Ded. only) -> [CL/SL/AL only] joining month -> first 30 days -> probation (1 paid leave) -> 3 consecutive CL -> balance (running).
@@ -3561,6 +3564,7 @@ def lp_verify_rows(avc_rows, wh, hist, lb, rng, lberr=''):
         if kk == 'CL': cl_run.setdefault(emp, set()).add(d)
         if kk in ('CL', 'SL'): slcl_run.setdefault(emp, set()).add(d)
         good.append(a)
+        LP_VINFO[(norm(a[0]), d, code or a[2])] = (remark, lp_bal_text(cur))
     return good, bad
 
 
@@ -3578,6 +3582,13 @@ def lp_stage_verify(avc_rows):
 
 
 def lp4_add(emp, d_from, d_to, lt, why, wh='', bal=''): LP4.add([emp, d_from, d_to, lt, wh, bal, why])
+
+
+def lp4_add_posted(r, why):
+    """A row that PASSED the verification but failed afterwards (posting / Decibel check): keep the verification data + the leave NAME in the rejection list."""
+    d = lp_date(r[3]); code, name = lp_ltype('9' if str(r[2]).upper() == (cfg.get('lu_cpl_type') or 'CPL').upper() else r[2])
+    wh, bal = LP_VINFO.get((norm(r[1]), d, code or r[2]), ('', ''))
+    lp4_add(r[1], r[3], r[4], name or r[2], why, wh, bal)
 
 
 def lp_save_box(box):
@@ -3804,7 +3815,7 @@ def lp_handle(m):
     elif kind == 'posted':
         _, ok, msg = m
         if ok is False:
-            for j in LP_STATE['jobs']: LP3.remove(j['i3']); lp4_add(j['r'][1], j['r'][3], j['r'][4], j['r'][2], f'Posting failed: {msg}'[:200])
+            for j in LP_STATE['jobs']: LP3.remove(j['i3']); lp4_add_posted(j['r'], f'Posting failed: {msg}'[:300])
             LP_STATE['jobs'] = []; LP_STATE['busy'] = False; lp_say(f'Leave Uplifter posting failed: {msg}', ERROR_RED); return
         for j in LP_STATE['jobs']: LP3.set_status(j['i3'], 'Awaiting verification')
         lp_say('Posted. Verifying the leaves in Decibel ...')
@@ -3817,7 +3828,7 @@ def lp_handle(m):
         for j, (found, why) in zip(LP_STATE['jobs'], out):
             if found: LP3.set_status(j['i3'], 'Uplifted'); good += 1
             elif 'leave type' in why.lower() and 'list' in why.lower(): LP3.set_status(j['i3'], 'Posted - check manually')          # this leave type name is not in the lookup list: cannot be verified, not a rejection
-            else: LP3.remove(j['i3']); lp4_add(j['r'][1], j['r'][3], j['r'][4], j['r'][2], why); bad += 1
+            else: LP3.remove(j['i3']); lp4_add_posted(j['r'], why); bad += 1
         lp_say(f'Done: {good} uplifted, {bad} rejected in verification.', GREEN if not bad else INK)
 
 
