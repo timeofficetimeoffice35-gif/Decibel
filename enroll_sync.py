@@ -1,5 +1,5 @@
 """Enroll Sync - Servis Tyres. UFace 800 / UFace 900 (ZKTeco), talks to the machines through the ZKTeco SDK (zkemkeeper).
- * Dashboard tab: Leave Posting Dashboard (CP Balance from the template -> CPL Entitlement page -> LeaveUplift, with rejection / progress files).
+ * Dashboard tab: Leave Posting Dashboard (CP Balance from the template -> CPL Entitlement page -> verification with the WH + LB reports -> LeaveUplift, with rejection / progress files).
  * Sourcing tab (was Verification Reports): Employee list, Work Hour (WH) and Leave Balance (LB) reports are downloaded from Decibel and updated automatically by a timer.
  * Attendance punch logs of the machines are collected (read only) and can be downloaded as Excel.
  * Daily punch logs + report files are e-mailed automatically (Email tab).
@@ -3421,6 +3421,175 @@ def lp_stage3(rows):
     LP_Q.put(('verified', out, ''))
 
 
+# ---- Verification BEFORE the uplift: the Smart Uploader rules (bookmarklet) run inside the exe on the WH report (daily remarks) + the LB report (joining date + balances)
+LP_TYPES = {'1': 'Casual', '2': 'Sick', '3': 'Annual', '5': 'Leave Without Pay', '9': 'Compensatory Leave', '10': 'Paternity Leave', '20': 'Official Visit', '21': 'Social Security Leave', '84': 'Lay Off Leave'}
+LP_KIND = {'1': 'CL', '2': 'SL', '3': 'AL'}                                       # only these three are paid leaves with a balance
+LP_LEAVEISH = re.compile(r'casual|sick|annual|leave|cpl|compensat|lwp|paternity|official|social|lay\s*off|\bcl\b|\bsl\b|\bal\b', re.I)
+
+
+def lp_ltype(t):
+    """Template leave type (code or name) -> (code, name). Unknown names have code ''."""
+    s = str(t or '').strip(); low = s.lower()
+    if s.isdigit() and s in LP_TYPES: return s, LP_TYPES[s]
+    for rx, c in ((r'^(casual|cl)\b', '1'), (r'^(sick|sl)\b', '2'), (r'^(annual|al|pl|privilege)\b', '3'), (r'^(lwp|leave without pay)', '5'), (r'^(cpl?|compensat)', '9')):
+        if re.match(rx, low): return c, LP_TYPES[c]
+    return '', s
+
+
+def lp_fmt_bal(v): return '' if v is None else (str(int(v)) if float(v) == int(v) else f'{v:g}')
+
+
+def lp_bal_text(info):
+    if not info: return 'Not in LB report'
+    parts = [f'{k}:{lp_fmt_bal(info.get(k))}' if info.get(k) is not None else f'{k}:?' for k in ('CL', 'SL', 'AL')]
+    if info.get('CPL') is not None: parts.append(f'CPL:{lp_fmt_bal(info["CPL"])}')
+    return ', '.join(parts)
+
+
+def _lp_read_table(path, need):
+    """First row that holds all the header words in `need` -> (header list, iterator of the rows below it). The reader is closed by the caller's loop end."""
+    reader = iter_rows(path); head = None; rows = []
+    try:
+        for i, r in enumerate(reader):
+            if head is None:
+                h = [' '.join(str(c if c is not None else '').split()).lower() for c in r]
+                if all(any(w in x for x in h) for w in need): head = h
+                elif i >= 150: break
+            else: rows.append(list(r))
+    finally:
+        try: reader.close()
+        except Exception: pass
+    if head is None: raise ValueError('header row not found (' + ', '.join(need) + ')')
+    return head, rows
+
+
+def lp_load_wh():
+    """WH report -> ({(emp, date): remark}, {emp: {'cl': set(dates), 'slcl': set(dates)}}, (first date, last date))."""
+    p = report_file('WH')
+    if not p: raise ValueError('the WH report is not downloaded yet (Sourcing tab -> Work Hour report)')
+    head, rows = _lp_read_table(p, ('emp id', 'attendance date', 'remarks'))
+    ci, cd, cr = (next(i for i, x in enumerate(head) if w in x) for w in ('emp id', 'attendance date', 'remarks'))
+    wh, hist, lo, hi = {}, {}, None, None
+    for r in rows:
+        if len(r) <= max(ci, cd, cr): continue
+        emp, d = norm(r[ci]), lp_date(r[cd])
+        if not emp or d is None: continue
+        rem = ' '.join(str(r[cr] if r[cr] is not None else '').split()); wh[(emp, d)] = rem; lo = d if lo is None or d < lo else lo; hi = d if hi is None or d > hi else hi
+        low = rem.lower()
+        if re.match(r'^(casual|cl)\b', low): hist.setdefault(emp, {'cl': set(), 'slcl': set()})['cl'].add(d); hist[emp]['slcl'].add(d)
+        elif re.match(r'^(sick|sl)\b', low): hist.setdefault(emp, {'cl': set(), 'slcl': set()})['slcl'].add(d)
+    if not wh: raise ValueError('no data rows in the WH report')
+    return wh, hist, (lo, hi)
+
+
+def lp_load_lb():
+    """LB report -> {emp: {'join': date, 'CL': n, 'SL': n, 'AL': n, 'CPL': n}} + a note with the columns that were used (so a wrong guess is visible in the log).
+    Wide report (one column per leave type) and long report (Leave Type + Balance columns) are both understood."""
+    p = report_file('LB')
+    if not p: raise ValueError('the LB report is not downloaded yet (Sourcing tab -> Leave Balance report)')
+    head, rows = _lp_read_table(p, ('emp id',))
+    ci = next(i for i, x in enumerate(head) if x == 'emp id' or 'emp id' in x)
+    cj = next((i for i, x in enumerate(head) if 'join' in x or x in ('doj', 'date of joining')), None)
+    num = lambda v: (lp_num(v, None) if str(v if v is not None else '').strip() else None)
+    out, used = {}, []
+    ct = next((i for i, x in enumerate(head) if x in ('leave type', 'leave', 'leavetype', 'leave name', 'type')), None)
+    cb = next((i for i, x in enumerate(head) if 'bal' in x), None)
+    if ct is not None and cb is not None:                                                        # long report
+        used.append(f'{head[ct]} / {head[cb]}')
+        for r in rows:
+            if len(r) <= max(ci, ct, cb): continue
+            emp = norm(r[ci])
+            if not emp: continue
+            o = out.setdefault(emp, {'join': None})
+            if cj is not None and len(r) > cj and o['join'] is None: o['join'] = lp_date(r[cj])
+            lt = lp_ltype(r[ct])[0]; k = LP_KIND.get(lt) or ('CPL' if lt == '9' else None)
+            if k: o[k] = num(r[cb])
+    else:                                                                                        # wide report
+        cols = {}
+        for k, words in (('CL', ('casual', 'cl')), ('SL', ('sick', 'sl')), ('AL', ('annual', 'al', 'privilege')), ('CPL', ('cpl', 'compensat', 'comp off'))):
+            c = [i for i, x in enumerate(head) if any(x == w or x.startswith(w + ' ') or x.endswith(' ' + w) or (len(w) > 3 and w in x) for w in words)]
+            b = [i for i in c if 'bal' in head[i]]
+            pick = b[0] if b else (c[0] if len(c) == 1 else (c[-1] if c else None))
+            if pick is not None: cols[k] = pick; used.append(f'{k}={head[pick]}')
+        for r in rows:
+            if len(r) <= ci: continue
+            emp = norm(r[ci])
+            if not emp: continue
+            o = {'join': lp_date(r[cj]) if cj is not None and len(r) > cj else None}
+            for k, c in cols.items(): o[k] = num(r[c]) if len(r) > c else None
+            out[emp] = o
+    if cj is not None: used.append(f'join={head[cj]}')
+    if not out: raise ValueError('no data rows in the LB report')
+    return out, 'LB columns used: ' + (', '.join(used) or 'none recognised')
+
+
+def lp_verify_rows(avc_rows, wh, hist, lb, rng, lberr=''):
+    """The Smart Uploader rules. avc_rows = [Emp ID, MM/DD/YYYY, Leave Type, Remarks] -> (ok rows, [{'a', 'wh', 'bal', 'why'}]).
+    Order: record -> status (Absent / Fullday Ded. only) -> [CL/SL/AL only] joining month -> first 30 days -> probation (1 paid leave) -> 3 consecutive CL -> balance (running).
+    CPL and the other unpaid / special leaves have no balance check here (CPL balance was already created on the CPL Entitlement page)."""
+    good, bad, seen, run, cl_run, slcl_run = [], [], set(), {}, {}, {}
+    for a in avc_rows:
+        emp, d = norm(a[0]), lp_date(a[1]); code, name = lp_ltype(a[2]); kk = LP_KIND.get(code, ''); info = lb.get(emp) if lb else None
+        if kk and info is not None and emp not in run: run[emp] = {k: info.get(k) for k in ('CL', 'SL', 'AL')}
+        cur = dict(info or {}); cur.update(run.get(emp, {})); remark = wh.get((emp, d)) if d else None
+
+        def rj(why): bad.append({'a': a, 'wh': remark or '', 'bal': lp_bal_text(cur if info else None) if (lb or kk) else '', 'why': why})
+        if d is None: rj('Date is not readable'); continue
+        if (emp, d) in seen: rj('Duplicate row in the file (same employee + date)'); continue
+        seen.add((emp, d))
+        if remark is None:
+            rj(f'No Record in WH report (WH report covers {rng[0]:%d-%b-%Y} to {rng[1]:%d-%b-%Y})' if d < rng[0] or d > rng[1] else 'No Record in WH report'); continue
+        if re.sub(r'[^a-z]', '', remark.lower()) not in ('absent', 'fulldayded'):
+            rj(f'Already Posted / Leave ({remark})' if LP_LEAVEISH.search(remark) else f'Not Applicable ({remark})'); continue
+        if not kk: good.append(a); continue
+        if lberr: rj(f'LB report: {lberr}'); continue
+        if info is None: rj('Employee not found in the LB report'); continue
+        jd = info.get('join')
+        if jd is None: rj('Joining date not found in the LB report'); continue
+        pd = (d - jd).days
+        if jd.month == d.month and jd.year == d.year: rj('No Paid Leave in Joining Month'); continue
+        if kk in ('CL', 'SL') and pd < 30: rj('No Paid Leave in First 30 Days'); continue
+        past = (hist.get(emp, {}).get('slcl', set()) | slcl_run.get(emp, set()))
+        if kk in ('CL', 'SL') and pd < 90 and any(jd + timedelta(days=30) <= x < d for x in past): rj('Only 1 Paid Leave in Probation'); continue
+        if kk == 'CL':
+            cl = hist.get(emp, {}).get('cl', set()) | cl_run.get(emp, set()); one = timedelta(days=1)
+            if any(((d + one * x) in cl and (d + one * y) in cl) for x, y in ((-2, -1), (-1, 1), (1, 2))): rj('3 Consecutive CL Not Allowed'); continue
+        bal = run[emp].get(kk)
+        if bal is None: rj(f'{kk} balance not found in the LB report'); continue
+        if bal < 1: rj('Zero Balance'); continue
+        run[emp][kk] = bal - 1
+        if kk == 'CL': cl_run.setdefault(emp, set()).add(d)
+        if kk in ('CL', 'SL'): slcl_run.setdefault(emp, set()).add(d)
+        good.append(a)
+    return good, bad
+
+
+def lp_stage_verify(avc_rows):
+    """Thread (read only): WH + LB reports -> Smart Uploader rules -> ('v1', ok rows, rejected rows, note)."""
+    try:
+        wh, hist, rng = lp_load_wh(); lb, note, lberr = None, '', ''
+        if any(LP_KIND.get(lp_ltype(a[2])[0]) for a in avc_rows):                                  # the LB report is only needed for CL / SL / AL
+            try: lb, note = lp_load_lb()
+            except Exception as e: lberr = str(e)
+        good, bad = lp_verify_rows(avc_rows, wh, hist, lb, rng, lberr)
+        if note: log(f'Leave Posting [Verification] {note}')
+        LP_Q.put(('v1', good, bad, lberr))
+    except Exception as e: LP_Q.put(('error', f'Verification could not be done, nothing was posted to LeaveUplift (a CPL balance saved before this is not affected): {e}'))
+
+
+def lp4_add(emp, d_from, d_to, lt, why, wh='', bal=''): LP4.add([emp, d_from, d_to, lt, wh, bal, why])
+
+
+def lp_save_box(box):
+    """Rejection file of a box is saved automatically to <Reports folder>\\CPL Balance (like the bookmarklet's Rejected_Leaves.csv download)."""
+    try:
+        rows = box.file_rows()
+        if not rows: return
+        d = os.path.join(rep_folder(), 'CPL Balance'); os.makedirs(d, exist_ok=True); fp = os.path.join(d, f'{box.stub}_{datetime.now():%Y%m%d_%H%M%S}.xlsx'); lp_write_table(fp, box.export_cols, rows)
+        LP_STATE['out'] = d; lp_out.config(text=lp_out.cget('text') + f'   |   {box.stub} saved ({len(rows)})', cursor='hand2'); log(f'Leave Posting: {box.stub} saved: {fp}')
+    except Exception as e: log(f'Leave Posting: {box.stub} could not be saved automatically: {e}')
+
+
 class LPBox(tk.Frame):
     """One card of the Leave Posting Dashboard: title, counter, tick-box list, Download Excel File (export_cols = the columns of the file that is downloaded)."""
     def __init__(self, parent, title, desc, color, cols, widths, stub, export_cols=None, text_fg=None):
@@ -3540,8 +3709,8 @@ lp_grid_f = tk.Frame(lp_in, bg=BG); lp_grid_f.pack(fill='both', expand=True, pad
 for _i in (0, 1): lp_grid_f.columnconfigure(_i, weight=1, uniform='lp')
 LP1 = LPBox(lp_grid_f, 'CPL Balance', 'Employees who have CPL balance. They are selected and posted automatically; the progress file downloads from here.', GREEN, ['Employee ID', 'From Date', 'To Date', 'Days', 'Status'], [90, 90, 90, 50, 110], 'AVC_Upload', ['Emp ID', 'Attendance Date', 'Leave Type', 'Remarks'], text_fg=LP_OK_FG)
 LP2 = LPBox(lp_grid_f, 'CPL Rejections', 'Employees whose CPL balance will not be created. The details of every rejection are shown here; the rejection file downloads from here.', ERROR_RED, ['Employee ID', 'From Date', 'To Date', 'Days', 'Reason'], [90, 90, 90, 50, 180], 'CP_Balance_Rejection', ['Emp ID', 'Leave Type', 'Leave Date', 'OT Date/Remarks', 'Rejection Reason'], text_fg=LP_BAD_FG)
-LP3 = LPBox(lp_grid_f, 'Leave Uplifter', 'The successful data (AVC_Upload) comes here. The leave is uplifted after verification.', PRIMARY, ['Emp ID', 'From Date', 'To Date', 'Leave Type', 'Status'], [88, 90, 90, 70, 110], 'Leave_Uplifter', text_fg=LP_OK_FG)
-LP4 = LPBox(lp_grid_f, 'Leave Uplifter Rejections', 'Rows rejected during verification, before the uplift, are shown here.', '#e08a00', ['Emp ID', 'From Date', 'To Date', 'Leave Type', 'Reason'], [88, 90, 90, 70, 150], 'Leave_Uplifter_Rejections', text_fg=LP_BAD_FG)
+LP3 = LPBox(lp_grid_f, 'Leave Uplifter', 'Only leaves that passed the verification (workhour remark Absent / Fullday Ded., leave policy, balance) come here and are uplifted.', PRIMARY, ['Emp ID', 'From Date', 'To Date', 'Leave Type', 'Status'], [88, 90, 90, 70, 110], 'Leave_Uplifter', text_fg=LP_OK_FG)
+LP4 = LPBox(lp_grid_f, 'Leave Uplifter Rejections', 'Leaves rejected in verification (WH report remarks + LB report rules) before the uplift. Each row shows the workhour remark and the leave balance; the file downloads from here.', '#e08a00', ['Emp ID', 'From Date', 'To Date', 'Leave Type', 'Workhour Remarks', 'Leave Balance', 'Reason'], [70, 82, 82, 64, 100, 130, 190], 'Leave_Uplifter_Rejections', text_fg=LP_BAD_FG)
 for _b, _r, _c in ((LP1, 0, 0), (LP2, 0, 1), (LP3, 1, 0), (LP4, 1, 1)): _b.grid(row=_r, column=_c, sticky='nsew', padx=6, pady=6)
 
 
@@ -3566,14 +3735,21 @@ def lp_choose():
 
 
 def lp_start_uplift(avc_rows):
-    """Main thread: the AVC rows -> Leave Uplifter box -> thread that posts + verifies."""
+    """Main thread: every row that survived the CPL step is verified FIRST (WH report remarks + LB report balances / joining date). Only the OK rows are posted."""
+    LP_STATE['jobs'] = []
+    if not avc_rows: LP_STATE['busy'] = False; lp_say('Done - nothing to post to the Leave Uplifter.', INK); return
+    lp_say(f'Verifying {len(avc_rows)} row(s) with the Work Hour and Leave Balance reports ...'); threading.Thread(target=lp_stage_verify, args=(list(avc_rows),), daemon=True).start()
+
+
+def lp_post_rows(avc_rows):
+    """Main thread: the verified AVC rows -> Leave Uplifter box -> thread that posts + verifies in Decibel."""
     rows, LP_STATE['jobs'] = [], []
     for a in avc_rows:
         r = lp_lu_row(a)
-        if r is None: LP4.add([a[0], a[1], a[1], a[2], 'Date is not readable']); continue
+        if r is None: lp4_add(a[0], a[1], a[1], a[2], 'Date is not readable'); continue
         rows.append(r); LP_STATE['jobs'].append({'r': r, 'i3': LP3.add([r[1], r[3], r[4], r[2], 'Posting ...'])})
     if not rows: LP_STATE['busy'] = False; lp_say('Done - nothing to post to the Leave Uplifter.', INK); return
-    lp_say(f'Posting {len(rows)} row(s) to the Leave Uplifter ...'); threading.Thread(target=lp_stage3, args=(rows,), daemon=True).start()
+    lp_say(f'Posting {len(rows)} verified row(s) to the Leave Uplifter ...'); threading.Thread(target=lp_stage3, args=(rows,), daemon=True).start()
 
 
 def lp_handle(m):
@@ -3617,10 +3793,18 @@ def lp_handle(m):
         t = f'File: {LP_STATE["file"]}\n\nCPL Balance is not ticked - the CPL Entitlement page is skipped.\n{len(avc)} row(s) will be posted to LeaveUplift and verified in Decibel.\n\nContinue?'
         if lu_auto_v.get() or messagebox.askyesno('Leave Posting', t, parent=root): lp_start_uplift(avc)
         else: LP_STATE['busy'] = False; lp_say('Cancelled - nothing was posted.')
+    elif kind == 'v1':                                                                              # verification finished
+        _, good, bad, lberr = m
+        for x in bad:
+            a = x['a']; d = lp_date(a[1]); f = d.strftime('%d-%b-%Y') if d else a[1]; lp4_add(a[0], f, f, lp_ltype(a[2])[1] or a[2], x['why'], x['wh'], x['bal'])
+        if bad: lp_save_box(LP4)
+        lp_say(f'Verification done: {len(good)} OK (going to the Leave Uplifter), {len(bad)} rejected.' + (f'  LB report problem: {lberr}' if lberr else ''), INK if not lberr else ERROR_RED)
+        if not good: LP_STATE['busy'] = False; return
+        lp_post_rows(good)
     elif kind == 'posted':
         _, ok, msg = m
         if ok is False:
-            for j in LP_STATE['jobs']: LP3.remove(j['i3']); LP4.add([j['r'][1], j['r'][3], j['r'][4], j['r'][2], f'Posting failed: {msg}'[:200]])
+            for j in LP_STATE['jobs']: LP3.remove(j['i3']); lp4_add(j['r'][1], j['r'][3], j['r'][4], j['r'][2], f'Posting failed: {msg}'[:200])
             LP_STATE['jobs'] = []; LP_STATE['busy'] = False; lp_say(f'Leave Uplifter posting failed: {msg}', ERROR_RED); return
         for j in LP_STATE['jobs']: LP3.set_status(j['i3'], 'Awaiting verification')
         lp_say('Posted. Verifying the leaves in Decibel ...')
@@ -3633,7 +3817,7 @@ def lp_handle(m):
         for j, (found, why) in zip(LP_STATE['jobs'], out):
             if found: LP3.set_status(j['i3'], 'Uplifted'); good += 1
             elif 'leave type' in why.lower() and 'list' in why.lower(): LP3.set_status(j['i3'], 'Posted - check manually')          # this leave type name is not in the lookup list: cannot be verified, not a rejection
-            else: LP3.remove(j['i3']); LP4.add([j['r'][1], j['r'][3], j['r'][4], j['r'][2], why]); bad += 1
+            else: LP3.remove(j['i3']); lp4_add(j['r'][1], j['r'][3], j['r'][4], j['r'][2], why); bad += 1
         lp_say(f'Done: {good} uplifted, {bad} rejected in verification.', GREEN if not bad else INK)
 
 
