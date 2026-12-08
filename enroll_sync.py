@@ -2716,18 +2716,24 @@ def lu_post(rows, url=None, manual=True):
     if has_login(): LIST['refused'] = who; dump('still on the login page'); raise LoginFailed('Decibel login failed - check the User ID / password')
 
     def find():
-        f = next((f for f in _dc_forms(ses.page) if any(e['t'] == 'textarea' and e.get('n') for e in f['els'])), None)
-        if f is None: dump('LeaveUplift form not found'); raise ValueError('LeaveUplift page not recognised (no paste box found) - saved as last_leaveuplift.html in the EnrollSync settings folder')
-        ta = next(e['n'] for e in f['els'] if e['t'] == 'textarea' and e.get('n'))
-        sel = next((e for e in f['els'] if e['t'] == 'select' and e.get('n') and any(CLIENT_RE.search(' '.join(tx.lower().split())) for _, tx, _ in e['opts'])), None)
-        if sel is None: dump('client not in the list'); raise ValueError('client "Service Tyres Private Limited" not in the Client list')
-        cv, on = next((v, s) for v, tx, s in sel['opts'] if CLIENT_RE.search(' '.join(tx.lower().split())))
+        forms = _dc_forms(ses.page)
+        isel = lambda f: next((e for e in f['els'] if e['t'] == 'select' and e.get('n') and any(CLIENT_RE.search(' '.join(tx.lower().split())) for _, tx, _ in e['opts'])), None)
+        f = next((f for f in forms if isel(f) and any(e['t'] == 'textarea' and e.get('n') for e in f['els'])), None) or next((f for f in forms if isel(f)), None)
+        if f is None:
+            seen = '; '.join(', '.join(f"{e['t']}:{e.get('n') or '-'}" for e in fm['els'])[:150] for fm in forms)[:400]
+            dump('client list not found'); raise ValueError(f'LeaveUplift page not recognised (no Client list found; page url {ses.url}; fields: {seen or "no form"}) - saved as last_leaveuplift.html in the EnrollSync settings folder')
+        sel = isel(f)
+        cv, on = next((v, s_) for v, tx, s_ in sel['opts'] if CLIENT_RE.search(' '.join(tx.lower().split())))
+        ta = next((e['n'] for e in f['els'] if e['t'] == 'textarea' and e.get('n')), None)
         return f, ta, sel['n'], cv, on, urllib.parse.urljoin(ses.url, f['action'])
 
     form, ta, sn, cv, on, action = find()
-    if not on:                                                                         # choose the client: the page may reload itself here
+    if not on or ta is None:                                                           # choose the client: the page reloads itself and the paste box can appear only now
         ses.go(action, _dc_payload(form, {sn: cv, '__EVENTTARGET': sn, '__EVENTARGUMENT': ''}))
         form, ta, sn, cv, on, action = find()
+    if ta is None:
+        dump('paste box not found after choosing the client')
+        raise ValueError('LeaveUplift page: the paste box was not found even after choosing the Client - saved as last_leaveuplift.html in the EnrollSync settings folder (fields: ' + ', '.join(f"{e['t']}:{e.get('n') or '-'}" for e in form['els'])[:300] + ')')
     btn = next((e for e in form['els'] if e['t'] in ('submit', 'image', 'button') and e.get('n') and not e.get('dis')
                 and (re.search(r'\bpost\b', ' '.join((e.get('v') or '', e.get('x') or '')).lower()) or (e['n'] or '').lower().endswith('post'))), None)
     if btn is None: dump('Post button not found'); raise ValueError('the Post button was not found on the LeaveUplift page - saved as last_leaveuplift.html')
@@ -3391,11 +3397,16 @@ def lp_stage2(ctx):
 
 
 def lp_lu_row(avc):
-    """AVC_Upload row (Emp ID, Attendance Date, Leave Type, Remarks) -> the 11 LeaveUplift columns."""
+    """AVC_Upload row (Emp ID, Attendance Date, Leave Type, Remarks) -> the 11 LeaveUplift columns.
+    The 7 required ones are always filled: EmpIndex (LB report), EmpID, LeaveType (code), FromDate, ToDate, TotalDays, Remarks."""
     d = lp_date(avc[1]); fmt = cfg.get('lu_date_fmt') or '%d-%b-%Y'; uid = (cfg.get('lu_userid') or cfg.get('dc_user') or '').strip()
-    lt = (cfg.get('lu_cpl_type') or 'CPL') if lp_is_cp(avc[2]) else avc[2]; lt = (cfg.get('lu_type_map') or {}).get(lt.lower(), lt)
     if d is None: return None
-    return ['', avc[0], lt, d.strftime(fmt), d.strftime(fmt), '1', avc[3], '', '', '', uid]
+    if lp_is_cp(avc[2]): lt = cfg.get('lu_cpl_type') or 'CPL'
+    else: code = lp_ltype(avc[2])[0]; lt = code or avc[2]                                      # 1 / 2 / 3 / 5 ... as in the template
+    lt = (cfg.get('lu_type_map') or {}).get(str(lt).lower(), lt)
+    idx = LP_IDX.get(norm(avc[0]), ''); rem = str(avc[3] or '').strip() or 'Leave'
+    if not idx: return None
+    return [idx, avc[0], lt, d.strftime(fmt), d.strftime(fmt), '1', rem, '', '', '', uid]
 
 
 def lp_stage3(rows):
@@ -3482,13 +3493,38 @@ def lp_load_wh():
     return wh, hist, (lo, hi)
 
 
+def lp_merge_head(head, rows):
+    """LB report with a 2-row header (row 1: Casual Leave / Sick Leave / Annual Leave, row 2: Allowed / Availed / Ded./Encash / Closing).
+    HTML exports do not repeat the group name over its columns (colspan), so without this the leave columns shift (CL = Allowed, SL = CL Availed, AL = CL Ded.).
+    -> (full header, data rows). A header without a second row is returned unchanged."""
+    if not rows: return head, rows
+    sub = [' '.join(str(c if c is not None else '').split()).lower() for c in rows[0]]
+    names = ('allowed', 'availed', 'ded', 'encash', 'closing', 'opening', 'balance', 'bal')
+    idx = [i for i, x in enumerate(sub) if x and any(x.startswith(n) for n in names)]
+    if len(idx) < 3: return head, rows
+    rows = rows[1:]
+    if idx[0] > 0 and len(sub) >= len(head):                                                     # merged cells (xlsx): same width as the data, group name only over its first column
+        out, grp = [], ''
+        for i in range(len(sub)):
+            h = head[i] if i < len(head) else ''
+            if sub[i]: grp = h or grp; out.append((grp + ' ' + sub[i]).strip())
+            else: out.append(h)
+        return out, rows
+    ng = max(1, sum(1 for x in sub if x.startswith('closing') or x.startswith('balance') or x == 'bal'))      # HTML: row 2 holds only the sub columns
+    per = len(idx) // ng; groups = head[len(head) - ng:]; fixed = head[:len(head) - ng]
+    out = list(fixed)
+    for g, gname in enumerate(groups): out += [(gname + ' ' + x).strip() for x in sub[g * per:(g + 1) * per]]
+    return out, rows
+
+
 def lp_load_lb():
     """LB report -> {emp: {'join': date, 'CL': n, 'SL': n, 'AL': n, 'CPL': n}} + a note with the columns that were used (so a wrong guess is visible in the log).
     Wide report (one column per leave type) and long report (Leave Type + Balance columns) are both understood."""
     p = report_file('LB')
     if not p: raise ValueError('the LB report is not downloaded yet (Sourcing tab -> Leave Balance report)')
-    head, rows = _lp_read_table(p, ('emp id',))
+    head, rows = _lp_read_table(p, ('emp id',)); head, rows = lp_merge_head(head, rows)
     ci = next(i for i, x in enumerate(head) if x == 'emp id' or 'emp id' in x)
+    cx = next((i for i, x in enumerate(head) if x in ('emp index', 'employee index', 'empindex', 'employeeindex')), None)
     cj = next((i for i, x in enumerate(head) if 'join' in x or x in ('doj', 'date of joining')), None)
     num = lambda v: (lp_num(v, None) if str(v if v is not None else '').strip() else None)
     out, used = {}, []
@@ -3500,7 +3536,8 @@ def lp_load_lb():
             if len(r) <= max(ci, ct, cb): continue
             emp = norm(r[ci])
             if not emp: continue
-            o = out.setdefault(emp, {'join': None})
+            o = out.setdefault(emp, {'join': None, 'idx': ''})
+            if cx is not None and len(r) > cx and not o['idx']: o['idx'] = lu_cell(r[cx])
             if cj is not None and len(r) > cj and o['join'] is None: o['join'] = lp_date(r[cj])
             lt = lp_ltype(r[ct])[0]; k = LP_KIND.get(lt) or ('CPL' if lt == '9' else None)
             if k: o[k] = num(r[cb])
@@ -3508,21 +3545,23 @@ def lp_load_lb():
         cols = {}
         for k, words in (('CL', ('casual', 'cl')), ('SL', ('sick', 'sl')), ('AL', ('annual', 'al', 'privilege')), ('CPL', ('cpl', 'compensat', 'comp off'))):
             c = [i for i, x in enumerate(head) if any(x == w or x.startswith(w + ' ') or x.endswith(' ' + w) or (len(w) > 3 and w in x) for w in words)]
-            b = [i for i in c if 'bal' in head[i]]
+            b = [i for i in c if 'closing' in head[i]] or [i for i in c if 'bal' in head[i]]
             pick = b[0] if b else (c[0] if len(c) == 1 else (c[-1] if c else None))
             if pick is not None: cols[k] = pick; used.append(f'{k}={head[pick]}')
         for r in rows:
             if len(r) <= ci: continue
             emp = norm(r[ci])
             if not emp: continue
-            o = {'join': lp_date(r[cj]) if cj is not None and len(r) > cj else None}
+            o = {'join': lp_date(r[cj]) if cj is not None and len(r) > cj else None, 'idx': lu_cell(r[cx]) if cx is not None and len(r) > cx else ''}
             for k, c in cols.items(): o[k] = num(r[c]) if len(r) > c else None
             out[emp] = o
     if cj is not None: used.append(f'join={head[cj]}')
+    if cx is not None: used.append(f'index={head[cx]}')
     if not out: raise ValueError('no data rows in the LB report')
     return out, 'LB columns used: ' + (', '.join(used) or 'none recognised')
 
 
+LP_IDX = {}                                                                    # emp -> EmpIndex (from the LB report), required in the backend row
 LP_VINFO = {}                                                                  # (emp, date, leave type) -> (WH remark, balance text) of every row that PASSED the verification
 
 
@@ -3544,9 +3583,10 @@ def lp_verify_rows(avc_rows, wh, hist, lb, rng, lberr=''):
             rj(f'No Record in WH report (WH report covers {rng[0]:%d-%b-%Y} to {rng[1]:%d-%b-%Y})' if d < rng[0] or d > rng[1] else 'No Record in WH report'); continue
         if re.sub(r'[^a-z]', '', remark.lower()) not in ('absent', 'fulldayded'):
             rj(f'Already Posted / Leave ({remark})' if LP_LEAVEISH.search(remark) else f'Not Applicable ({remark})'); continue
-        if not kk: good.append(a); continue
         if lberr: rj(f'LB report: {lberr}'); continue
         if info is None: rj('Employee not found in the LB report'); continue
+        if not info.get('idx'): rj('EmpIndex not found in the LB report'); continue                           # EmpIndex is a required backend column
+        if not kk: LP_IDX[emp] = info['idx']; good.append(a); continue
         jd = info.get('join')
         if jd is None: rj('Joining date not found in the LB report'); continue
         pd = (d - jd).days
@@ -3563,7 +3603,7 @@ def lp_verify_rows(avc_rows, wh, hist, lb, rng, lberr=''):
         run[emp][kk] = bal - 1
         if kk == 'CL': cl_run.setdefault(emp, set()).add(d)
         if kk in ('CL', 'SL'): slcl_run.setdefault(emp, set()).add(d)
-        good.append(a)
+        LP_IDX[emp] = info['idx']; good.append(a)
         LP_VINFO[(norm(a[0]), d, code or a[2])] = (remark, lp_bal_text(cur))
     return good, bad
 
@@ -3572,9 +3612,8 @@ def lp_stage_verify(avc_rows):
     """Thread (read only): WH + LB reports -> Smart Uploader rules -> ('v1', ok rows, rejected rows, note)."""
     try:
         wh, hist, rng = lp_load_wh(); lb, note, lberr = None, '', ''
-        if any(LP_KIND.get(lp_ltype(a[2])[0]) for a in avc_rows):                                  # the LB report is only needed for CL / SL / AL
-            try: lb, note = lp_load_lb()
-            except Exception as e: lberr = str(e)
+        try: lb, note = lp_load_lb()                                                                # needed for EmpIndex (every row) + joining date / balances (CL / SL / AL)
+        except Exception as e: lberr = str(e)
         good, bad = lp_verify_rows(avc_rows, wh, hist, lb, rng, lberr)
         if note: log(f'Leave Posting [Verification] {note}')
         LP_Q.put(('v1', good, bad, lberr))
@@ -3757,7 +3796,7 @@ def lp_post_rows(avc_rows):
     rows, LP_STATE['jobs'] = [], []
     for a in avc_rows:
         r = lp_lu_row(a)
-        if r is None: lp4_add(a[0], a[1], a[1], a[2], 'Date is not readable'); continue
+        if r is None: lp4_add(a[0], a[1], a[1], a[2], 'Date is not readable or EmpIndex missing'); continue
         rows.append(r); LP_STATE['jobs'].append({'r': r, 'i3': LP3.add([r[1], r[3], r[4], r[2], 'Posting ...'])})
     if not rows: LP_STATE['busy'] = False; lp_say('Done - nothing to post to the Leave Uplifter.', INK); return
     lp_say(f'Posting {len(rows)} verified row(s) to the Leave Uplifter ...'); threading.Thread(target=lp_stage3, args=(rows,), daemon=True).start()
@@ -3933,7 +3972,7 @@ ttk.Button(eb, text='Send daily report now', command=lambda: save() and threadin
 mstat = tk.StringVar(); tk.Label(bm, textvariable=mstat, bg=BG, fg=INK, font=FN).pack(anchor='w', padx=14)
 
 # ---- Status Board (bottom of the Verification Reports tab): when Employee list / WH / LB were last updated + tick / cross + the reason
-BOARD_ROWS = (('EMP', 'Employee List'), ('WH', 'Work Hour Report'), ('LB', 'Leave Balance Report'))
+BOARD_ROWS = (('WH', 'Work Hour Report'), ('LB', 'Leave Balance Report'))
 
 
 def report_file(kind):
