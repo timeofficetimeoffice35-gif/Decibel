@@ -3097,6 +3097,7 @@ LP_Q = queue.Queue()
 LP_STATE = {'busy': False, 'file': '', 'ctx': None, 'jobs': []}
 LP_TEMPLATE = ['Emp ID', 'Leave Type', 'Leave Date', 'OT Date/Remarks']
 LP_ON, LP_OFF = '\u2611', '\u2610'
+LP_OK_FG, LP_BAD_FG = '#1a7f37', '#9b1c1c'                                   # row text: green (OK boxes) / dark red (rejection boxes)
 LP_MON = ('jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec')
 
 
@@ -3410,8 +3411,8 @@ def lp_stage3(rows):
 
 class LPBox(tk.Frame):
     """One card of the Leave Posting Dashboard: title, counter, tick-box list, Download Excel File (export_cols = the columns of the file that is downloaded)."""
-    def __init__(self, parent, title, desc, color, cols, widths, stub, export_cols=None):
-        super().__init__(parent, bg=LINE); self.cols, self.stub, self.items = cols, stub, {}; self.export_cols = export_cols or cols
+    def __init__(self, parent, title, desc, color, cols, widths, stub, export_cols=None, text_fg=None):
+        super().__init__(parent, bg=LINE); self.cols, self.stub, self.items = cols, stub, {}; self.export_cols = export_cols or cols; self.text_fg = text_fg
         inner = tk.Frame(self, bg='white'); inner.pack(fill='both', expand=True, padx=1, pady=1)
         tk.Frame(inner, bg=color, width=5).pack(side='left', fill='y')
         body = tk.Frame(inner, bg='white'); body.pack(side='left', fill='both', expand=True, padx=14, pady=12)
@@ -3420,12 +3421,11 @@ class LPBox(tk.Frame):
         self.badge = tk.Label(top, text='0', font=FB, fg='white', bg=color, padx=12, pady=1); self.badge.pack(side='right')
         tk.Label(body, text=desc, font=('Segoe UI', 9), fg=MUTED, bg='white', justify='left', anchor='w', wraplength=440).pack(fill='x', pady=(4, 8))
         tw = tk.Frame(body, bg='white'); tw.pack(fill='both', expand=True)
-        self.tree = ttk.Treeview(tw, columns=('chk',) + tuple(cols), show='headings', height=6, selectmode='none')
-        self.tree.heading('chk', text=LP_OFF, command=self.toggle_all); self.tree.column('chk', width=34, anchor='center', stretch=False)
+        self.tree = ttk.Treeview(tw, columns=tuple(cols), show='headings', height=6, selectmode='none')
         for i, (c, w) in enumerate(zip(cols, widths)): self.tree.heading(c, text=c); self.tree.column(c, width=w, anchor='w', stretch=(i == len(cols) - 1))
         sb = ttk.Scrollbar(tw, orient='vertical', command=self.tree.yview); self.tree.configure(yscrollcommand=sb.set)
         self.tree.pack(side='left', fill='both', expand=True); sb.pack(side='right', fill='y')
-        self.tree.tag_configure('odd', background='#f7f9fc'); self.tree.bind('<Button-1>', self._click)
+        self.tree.tag_configure('odd', background='#f7f9fc'); self.tree.tag_configure('txt', foreground=text_fg or INK)             # row text colour: green = OK boxes, dark red = rejection boxes
         bot = tk.Frame(body, bg='white'); bot.pack(fill='x', pady=(10, 0))
         self.info = tk.Label(bot, text='No data yet', font=('Segoe UI', 9), fg=MUTED, bg='white'); self.info.pack(side='left')
         self.btn = ttk.Button(bot, text='Download Excel File', style='Primary.TButton', command=self.download); self.btn.pack(side='right'); self.btn.state(['disabled'])
@@ -3434,7 +3434,7 @@ class LPBox(tk.Frame):
 
     def add(self, vals, export=None):
         """vals = what the box shows; export = the row written to the downloaded file (default: the shown values)."""
-        iid = self.tree.insert('', 'end', values=(LP_OFF,) + tuple(vals), tags=('odd',) if len(self.items) % 2 else ()); self.items[iid] = [False, list(vals), list(export) if export else None]; self._refresh(); return iid
+        iid = self.tree.insert('', 'end', values=tuple(vals), tags=('txt', 'odd') if len(self.items) % 2 else ('txt',)); self.items[iid] = [False, list(vals), list(export) if export else None]; self._refresh(); return iid
 
     def file_rows(self, ticked_only=False):
         vs = [v for v in self.items.values() if v[0]] if ticked_only else []
@@ -3446,25 +3446,13 @@ class LPBox(tk.Frame):
     def set_status(self, iid, text):
         if iid in self.items: self.items[iid][1][-1] = text; self.tree.set(iid, self.cols[-1], text)
 
-    def _put(self, iid, on): self.items[iid][0] = on; self.tree.set(iid, 'chk', LP_ON if on else LP_OFF)
-
-    def _click(self, e):
-        if self.tree.identify_region(e.x, e.y) != 'cell' or self.tree.identify_column(e.x) != '#1': return
-        iid = self.tree.identify_row(e.y)
-        if iid: self._put(iid, not self.items[iid][0]); self._refresh()
-
-    def toggle_all(self):
-        on = bool(self.items) and not all(v[0] for v in self.items.values())
-        for iid in self.items: self._put(iid, on)
-        self._refresh()
-
     def _refresh(self):
         n, t = sum(1 for v in self.items.values() if v[0]), len(self.items)
-        self.badge.config(text=str(t)); self.tree.heading('chk', text=LP_ON if t and n == t else LP_OFF)
-        self.info.config(text='No data yet' if not t else (f'{n} of {t} ticked' if n else f'{t} row(s) - nothing ticked = all rows')); self.btn.state(['!disabled'] if t else ['disabled'])
+        self.badge.config(text=str(t))
+        self.info.config(text='No data yet' if not t else f'{t} row(s)'); self.btn.state(['!disabled'] if t else ['disabled'])
 
     def download(self):
-        rows = self.file_rows(ticked_only=True)
+        rows = self.file_rows()
         if not rows: return
         path = filedialog.asksaveasfilename(parent=root, title='Save Excel file', defaultextension='.xlsx', initialfile=f'{self.stub}_{datetime.now():%Y%m%d_%H%M}.xlsx', filetypes=[('Excel', '*.xlsx')])
         if not path: return
@@ -3526,7 +3514,7 @@ def lp_open_out(_e=None):
 
 
 ttk.Button(lp_bar, text='Download Template', command=lp_template).pack(side='left')
-lp_xl_btn = ttk.Button(lp_bar, text='Export to Excel', command=lp_export_grid); lp_xl_btn.pack(side='left', padx=(10, 0)); lp_xl_btn.state(['disabled'])
+lp_xl_btn = ttk.Button(lp_bar, text='Export to Excel', command=lp_export_grid); lp_xl_btn.state(['disabled'])                # not packed = not shown
 ttk.Button(lp_bar, text='\u21bb Refresh', command=lambda: lp_refresh()).pack(side='left', padx=(10, 0))
 ttk.Checkbutton(lp_bar, text='Auto-post', variable=lu_auto_v, style='Card.TCheckbutton', command=lu_auto_changed).pack(side='left', padx=(18, 0))
 lp_choose_btn = ttk.Button(lp_bar, text='Choose File', style='Primary.TButton', command=lambda: lp_choose()); lp_choose_btn.pack(side='right'); lp_file.pack(side='right', padx=(0, 10))
@@ -3535,10 +3523,10 @@ lp_out = tk.Label(lp_in, text='', font=('Segoe UI', 9), fg=MUTED, bg=BG, anchor=
 tk.Frame(lp_in, bg=LINE, height=1).pack(fill='x', padx=14, pady=(2, 6))
 lp_grid_f = tk.Frame(lp_in, bg=BG); lp_grid_f.pack(fill='both', expand=True, padx=8, pady=(0, 12))
 for _i in (0, 1): lp_grid_f.columnconfigure(_i, weight=1, uniform='lp')
-LP1 = LPBox(lp_grid_f, 'CPL Balance', 'Employees who have CPL balance. They are selected and posted automatically; the progress file downloads from here.', GREEN, ['Employee ID', 'From Date', 'To Date', 'Days', 'Status'], [90, 90, 90, 50, 110], 'AVC_Upload', ['Emp ID', 'Attendance Date', 'Leave Type', 'Remarks'])
-LP2 = LPBox(lp_grid_f, 'CPL Rejections', 'Employees whose CPL balance will not be created. The details of every rejection are shown here; the rejection file downloads from here.', ERROR_RED, ['Employee ID', 'From Date', 'To Date', 'Days', 'Reason'], [90, 90, 90, 50, 180], 'CP_Balance_Rejection', ['Emp ID', 'Leave Type', 'Leave Date', 'OT Date/Remarks', 'Rejection Reason'])
-LP3 = LPBox(lp_grid_f, 'Leave Uplifter', 'The successful data (AVC_Upload) comes here. The leave is uplifted after verification.', PRIMARY, ['Emp ID', 'From Date', 'To Date', 'Leave Type', 'Status'], [88, 90, 90, 70, 110], 'Leave_Uplifter')
-LP4 = LPBox(lp_grid_f, 'Leave Uplifter Rejections', 'Rows rejected during verification, before the uplift, are shown here.', '#e08a00', ['Emp ID', 'From Date', 'To Date', 'Leave Type', 'Reason'], [88, 90, 90, 70, 150], 'Leave_Uplifter_Rejections')
+LP1 = LPBox(lp_grid_f, 'CPL Balance', 'Employees who have CPL balance. They are selected and posted automatically; the progress file downloads from here.', GREEN, ['Employee ID', 'From Date', 'To Date', 'Days', 'Status'], [90, 90, 90, 50, 110], 'AVC_Upload', ['Emp ID', 'Attendance Date', 'Leave Type', 'Remarks'], text_fg=LP_OK_FG)
+LP2 = LPBox(lp_grid_f, 'CPL Rejections', 'Employees whose CPL balance will not be created. The details of every rejection are shown here; the rejection file downloads from here.', ERROR_RED, ['Employee ID', 'From Date', 'To Date', 'Days', 'Reason'], [90, 90, 90, 50, 180], 'CP_Balance_Rejection', ['Emp ID', 'Leave Type', 'Leave Date', 'OT Date/Remarks', 'Rejection Reason'], text_fg=LP_BAD_FG)
+LP3 = LPBox(lp_grid_f, 'Leave Uplifter', 'The successful data (AVC_Upload) comes here. The leave is uplifted after verification.', PRIMARY, ['Emp ID', 'From Date', 'To Date', 'Leave Type', 'Status'], [88, 90, 90, 70, 110], 'Leave_Uplifter', text_fg=LP_OK_FG)
+LP4 = LPBox(lp_grid_f, 'Leave Uplifter Rejections', 'Rows rejected during verification, before the uplift, are shown here.', '#e08a00', ['Emp ID', 'From Date', 'To Date', 'Leave Type', 'Reason'], [88, 90, 90, 70, 150], 'Leave_Uplifter_Rejections', text_fg=LP_BAD_FG)
 for _b, _r, _c in ((LP1, 0, 0), (LP2, 0, 1), (LP3, 1, 0), (LP4, 1, 1)): _b.grid(row=_r, column=_c, sticky='nsew', padx=6, pady=6)
 
 
