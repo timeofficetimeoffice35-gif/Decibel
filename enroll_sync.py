@@ -89,7 +89,7 @@ if not cfg.get('machines'):                                                   # 
         on = bool(r.get('ip')) if m['name'].startswith('IN') else r.get('on', True)
         ms.append({'name': m['name'], 'ip': r.get('ip', ''), 'on': on})
     cfg['machines'] = ms
-_blank_user = lambda: {'id': '', 'pw': '', 'active': True, 'wh': True, 'lb': True}
+_blank_user = lambda: {'id': '', 'pw': '', 'active': True}
 if not isinstance(cfg.get('dc_admin_user'), dict):                            # older settings: the Admin was one of the 5 slots -> now a separate entry on top
     _old = cfg.get('dc_users') or []
     try: _ai = int(cfg.get('dc_admin', 0))
@@ -1711,7 +1711,7 @@ SESSION = {'id': '', 'admin': False}                                            
 adm_state = tk.StringVar(value='')
 adm_id, adm_pw = tk.StringVar(value=cfg['dc_admin_user'].get('id', '')), tk.StringVar(value=cfg['dc_admin_user'].get('pw', ''))
 note(l1, 'The Admin (on top) and up to 5 users. When the program is opened, the Decibel sign-in page appears: ONLY the Admin and the users written here can sign in and work. '
-         'The Admin can add / change / remove users and set the restrictions (Active, Work Hour, Leave Balance). The reports are downloaded with the login of the person who signed in. '
+         'The Admin can add / change / remove users and switch a user off (Active). The reports are downloaded with the login of the person who signed in. '
          'Press \"Admin unlock\" and type the Admin password to change anything.').pack(anchor='w', pady=(0, 8))
 _lr = tk.Frame(l1, bg='white'); _lr.pack(fill='x', pady=(0, 8))
 lbl(_lr, 'Login link', fg=INK, font=FB, width=10, anchor='w').pack(side='left'); _le = ttk.Entry(_lr, textvariable=login_v); _le.pack(side='left', fill='x', expand=True); ADMIN_W.add(str(_le))
@@ -1722,16 +1722,15 @@ lbl(_ar, 'Password').pack(side='left'); _ae2 = ttk.Entry(_ar, textvariable=adm_p
 ADM_E.extend((_ae1, _ae2)); ADMIN_W.update((str(_ae1), str(_ae2)))
 tk.Frame(l1, bg=LINE, height=1).pack(fill='x', pady=(0, 8))
 _g = tk.Frame(l1, bg='white'); _g.pack(fill='x')
-for _c, _t in enumerate(('#', 'User ID', 'Password', 'Active', 'Work Hour', 'Leave Balance')):
+for _c, _t in enumerate(('#', 'User ID', 'Password', 'Active')):
     tk.Label(_g, text=_t, font=FB, fg=INK, bg='white').grid(row=0, column=_c, padx=6, pady=(0, 4), sticky='w')
 for _i in range(5):
     _u = cfg['dc_users'][_i] if _i < len(cfg['dc_users']) else _blank_user()
-    d = {'id': tk.StringVar(value=_u.get('id', '')), 'pw': tk.StringVar(value=_u.get('pw', '')), 'active': tk.BooleanVar(value=bool(_u.get('active', True))),
-         'wh': tk.BooleanVar(value=bool(_u.get('wh', True))), 'lb': tk.BooleanVar(value=bool(_u.get('lb', True)))}
+    d = {'id': tk.StringVar(value=_u.get('id', '')), 'pw': tk.StringVar(value=_u.get('pw', '')), 'active': tk.BooleanVar(value=bool(_u.get('active', True)))}
     DCU.append(d)
     tk.Label(_g, text=str(_i + 1), font=FN, fg=MUTED, bg='white').grid(row=_i + 1, column=0, padx=6, pady=3)
     _w = [ttk.Entry(_g, textvariable=d['id'], width=22), ttk.Entry(_g, textvariable=d['pw'], width=22, show='*'),
-          ttk.Checkbutton(_g, variable=d['active'], style='Card.TCheckbutton'), ttk.Checkbutton(_g, variable=d['wh'], style='Card.TCheckbutton'), ttk.Checkbutton(_g, variable=d['lb'], style='Card.TCheckbutton')]
+          ttk.Checkbutton(_g, variable=d['active'], style='Card.TCheckbutton')]
     for _c, _x in enumerate(_w, 1): _x.grid(row=_i + 1, column=_c, padx=6, pady=3, sticky='w'); ADMIN_W.add(str(_x))
     d['w'] = _w
 _ADM = {'open': False}
@@ -1763,7 +1762,7 @@ def admin_toggle():
 def users_save():
     if not _ADM['open']: messagebox.showinfo('Login', 'Press \"Admin unlock\" first - only the Admin can change the users.'); return
     admin = {'id': adm_id.get().strip(), 'pw': adm_pw.get()}
-    users = [{'id': d['id'].get().strip(), 'pw': d['pw'].get(), 'active': d['active'].get(), 'wh': d['wh'].get(), 'lb': d['lb'].get()} for d in DCU]
+    users = [{'id': d['id'].get().strip(), 'pw': d['pw'].get(), 'active': d['active'].get()} for d in DCU]
     if not admin['id'] or not admin['pw']: messagebox.showerror('Login', 'The Admin needs a User ID and a Password.'); return
     for n, u in enumerate(users, 1):
         if bool(u['id']) != bool(u['pw']): messagebox.showerror('Login', f'User {n}: both the User ID and the Password are needed (or leave both empty).'); return
@@ -1781,7 +1780,6 @@ def dc_allowed(kind):
     u = next((x for x in cfg.get('dc_users', []) if (x.get('id') or '').lower() == SESSION['id'].lower()), None)
     if u is None: return f'the login {SESSION["id"]} was removed by the Admin'
     if not u.get('active', True): return f'the login {u["id"]} is switched off by the Admin'
-    if kind in ('WH', 'LB') and not u.get('wh' if kind == 'WH' else 'lb', True): return f'the login {u["id"]} is not allowed to download the {"Work Hour" if kind == "WH" else "Leave Balance"} report (Admin restriction)'
     return ''
 
 
@@ -3538,35 +3536,32 @@ def poll():
 
 
 def decibel_login_gate():
-    """Decibel-style sign-in page shown when the exe opens. Only the Admin and the users written in Sourcing > Login can sign in."""
+    """Sign-in window shown when the exe opens, in the design of the exe. Only the Admin and the users written in Sourcing > Login can sign in."""
     adm = cfg.get('dc_admin_user') or {}
     if not adm.get('id') or not adm.get('pw'): return True                       # no Admin set up yet (first run): nothing to check
-    TEAL, TEAL_D, LNK = '#00b5b5', '#009494', '#0a74c9'
-    win = tk.Toplevel(root); win.title('Decibel - Sign in'); win.configure(bg=TEAL); win.resizable(False, False)
+    win = tk.Toplevel(root); win.title('Enroll Sync - Sign in'); win.configure(bg=BG); win.resizable(False, False)
     try: win.iconphoto(True, logo)
     except Exception: pass
-    W, H = min(900, win.winfo_screenwidth() - 40), min(640, win.winfo_screenheight() - 90)
+    W, H = 620, 560
     win.geometry(f'{W}x{H}+{max(0, (win.winfo_screenwidth() - W) // 2)}+{max(0, (win.winfo_screenheight() - H) // 3)}')
     res, tries = {'ok': False}, [0]
-    uid, pw, lang, err = tk.StringVar(), tk.StringVar(), tk.StringVar(value='English'), tk.StringVar()
-    tk.Label(win, text='DECIBEL', font=('Segoe UI', 30, 'bold'), fg='white', bg=TEAL).pack(pady=(64, 14))
-    card = tk.Frame(win, bg='white', highlightbackground='#a8dede', highlightthickness=2); card.pack()
-    inner = tk.Frame(card, bg='white'); inner.pack(padx=26, pady=22)
-    FL, FE = ('Segoe UI', 10), ('Segoe UI', 11)
-    tk.Label(inner, text='User ID', font=FL, fg='#555555', bg='white').pack(anchor='w')
-    e1 = tk.Entry(inner, textvariable=uid, font=FE, width=34, relief='solid', bd=1, highlightthickness=0); e1.pack(fill='x', pady=(4, 14), ipady=5)
-    tk.Label(inner, text='Password', font=FL, fg='#555555', bg='white').pack(anchor='w')
-    pr = tk.Frame(inner, bg='white'); pr.pack(fill='x', pady=(4, 14))
-    e2 = tk.Entry(pr, textvariable=pw, font=FE, show='*', relief='solid', bd=1, highlightthickness=0); e2.pack(side='left', fill='x', expand=True, ipady=5)
-    eye = tk.Button(pr, text='\u25c9', font=('Segoe UI', 10), fg='#888888', bg='#f2f2f2', relief='solid', bd=1, width=3, cursor='hand2')
-    eye.pack(side='left', fill='y')
-    eye.bind('<ButtonPress-1>', lambda _e: e2.config(show='')); eye.bind('<ButtonRelease-1>', lambda _e: e2.config(show='*'))
-    tk.Label(inner, text='Language', font=FL, fg='#555555', bg='white').pack(anchor='w')
-    ttk.Combobox(inner, textvariable=lang, values=('English',), state='readonly', font=FE).pack(fill='x', pady=(4, 14))
-    tk.Label(inner, textvariable=err, font=('Segoe UI', 9), fg=ERROR_RED, bg='white', wraplength=330, justify='left').pack(anchor='w')
-    br_ = tk.Frame(inner, bg='white'); br_.pack(fill='x', pady=(4, 0))
-    f_ = tk.Label(br_, text='Forgot Password?', font=FL, fg=LNK, bg='white', cursor='hand2'); f_.pack(side='left', anchor='n')
-    f_.bind('<Button-1>', lambda _e: messagebox.showinfo('Forgot Password', 'Please ask the Admin to give you a new password (Sourcing tab > Login).', parent=win))
+    uid, pw, err, show = tk.StringVar(), tk.StringVar(), tk.StringVar(), tk.BooleanVar(value=False)
+    hd_ = tk.Frame(win, bg='white'); hd_.pack(fill='x')                          # same header as the main window: logo + title
+    if logo: tk.Label(hd_, image=logo, bg='white').pack(side='left', padx=(18, 14), pady=4)
+    tb_ = tk.Frame(hd_, bg='white'); tb_.pack(side='left', pady=6)
+    tk.Label(tb_, text='Enroll Sync', font=('Segoe UI', 21, 'bold'), fg=INK, bg='white').pack(anchor='w')
+    tk.Label(tb_, text='Servis Tyres  |  UFace 800 / 900 punch logs and Decibel verification reports', font=('Segoe UI', 9), fg=MUTED, bg='white').pack(anchor='w')
+    tk.Frame(win, bg=PRIMARY, height=4).pack(fill='x')
+    tk.Label(win, text='Sign in', font=('Segoe UI', 16, 'bold'), fg=INK, bg=BG).pack(pady=(34, 2))
+    tk.Label(win, text='Use your Decibel User ID and Password to open the program', font=('Segoe UI', 9), fg=MUTED, bg=BG).pack(pady=(0, 16))
+    outer, card = make_card(win, None, px=26, py=22); outer.pack(padx=70, fill='x')
+    tk.Label(card, text='User ID', font=FB, fg=INK, bg='white').pack(anchor='w')
+    e1 = ttk.Entry(card, textvariable=uid, font=('Segoe UI', 11)); e1.pack(fill='x', pady=(4, 14), ipady=3)
+    tk.Label(card, text='Password', font=FB, fg=INK, bg='white').pack(anchor='w')
+    e2 = ttk.Entry(card, textvariable=pw, font=('Segoe UI', 11), show='*'); e2.pack(fill='x', pady=(4, 6), ipady=3)
+    tk.Checkbutton(card, text='Show password', variable=show, bg='white', activebackground='white', fg=MUTED, font=('Segoe UI', 9), bd=0, highlightthickness=0,
+                   command=lambda: e2.config(show='' if show.get() else '*')).pack(anchor='w')
+    tk.Label(card, textvariable=err, font=('Segoe UI', 9), fg=ERROR_RED, bg='white', wraplength=400, justify='left').pack(anchor='w', pady=(8, 0))
     def go(_e=None):
         u, p = uid.get().strip(), pw.get()
         if not u or not p: err.set('Enter the User ID and the Password'); return
@@ -3579,11 +3574,11 @@ def decibel_login_gate():
         tries[0] += 1
         if tries[0] >= 5: win.destroy(); return                                  # 5 wrong tries: the program closes
         err.set(f'Invalid User ID or Password ({5 - tries[0]} tries left)'); pw.set(''); e2.focus_set()
-    tk.Button(br_, text='Sign In', font=FL, fg='white', bg=TEAL_D, activebackground='#007c7c', activeforeground='white', relief='flat', bd=0, padx=16, pady=6, cursor='hand2', command=go).pack(side='right')
-    d_ = tk.Label(inner, text='Disclaimer', font=FL, fg=LNK, bg='white', cursor='hand2'); d_.pack(anchor='w', pady=(6, 0))
-    d_.bind('<Button-1>', lambda _e: messagebox.showinfo('Disclaimer', 'Only the Admin and the users added by the Admin can sign in to this program.', parent=win))
-    tk.Label(win, text=f'Decibel\u00ae HRMS. \u00a9 {datetime.now().year} DecibelBPO. All Rights Reserved.', font=('Segoe UI', 9), fg='white', bg=TEAL).pack(pady=(10, 0))
-    win.bind('<Return>', go); win.protocol('WM_DELETE_WINDOW', win.destroy)
+    bf_ = tk.Frame(card, bg='white'); bf_.pack(fill='x', pady=(14, 0))
+    ttk.Button(bf_, text='Sign In', style='Primary.TButton', command=go).pack(side='right')
+    ttk.Button(bf_, text='Exit', command=win.destroy).pack(side='right', padx=(0, 8))
+    tk.Label(win, text='Forgot the password? Ask the Admin (Sourcing tab > Login).  Only users added by the Admin can sign in.', font=('Segoe UI', 9), fg=MUTED, bg=BG).pack(pady=(14, 0))
+    win.bind('<Return>', go); win.bind('<Escape>', lambda _e: win.destroy()); win.protocol('WM_DELETE_WINDOW', win.destroy)
     win.lift(); win.attributes('-topmost', True); win.after(300, lambda: win.attributes('-topmost', False)); win.grab_set(); e1.focus_force()
     root.wait_window(win)
     return res['ok']
