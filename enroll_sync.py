@@ -1167,6 +1167,24 @@ except Exception:
     if logo:
         try: root.iconphoto(True, logo)
         except Exception: pass
+LP_ICO = None
+
+
+def _make_lp_ico():
+    """Builds a real Windows .ico (48 + 128 px, PNG inside) from the two LP icons -> the taskbar / title bar of EVERY window shows LP."""
+    import base64, struct
+    pngs = sorted((base64.b64decode(b) for b in (ICON_LP_SM_B64, ICON_LP_B64)), key=lambda b: struct.unpack('>I', b[16:20])[0])
+    head, body, off = struct.pack('<HHH', 0, 1, len(pngs)), b'', 6 + 16 * len(pngs)
+    for b in pngs:
+        w, h = struct.unpack('>II', b[16:24])
+        head += struct.pack('<BBBBHHII', w if w < 256 else 0, h if h < 256 else 0, 0, 0, 1, 32, len(b), off); body += b; off += len(b)
+    path = os.path.join(APP, 'lp.ico')
+    with open(path, 'wb') as f: f.write(head + body)
+    return path
+
+
+try: LP_ICO = _make_lp_ico(); root.iconbitmap(default=LP_ICO)                          # default = also the sign-in window and every dialog
+except Exception: LP_ICO = None
 _w, _h = min(1120, root.winfo_screenwidth() - 40), min(930, root.winfo_screenheight() - 90)
 root.geometry(f'{_w}x{_h}+{max(0, (root.winfo_screenwidth() - _w) // 2)}+10'); root.minsize(min(980, _w), min(640, _h))
 
@@ -1302,7 +1320,7 @@ def _walk(w):
 def apply_lock():
     try: free = {str(mt_box), str(mt_n), str(mt_save), str(dash_on), str(src_show), str(src_login), str(src_email)}                                                               # the report date filters only choose what to look at
     except NameError: free = set()
-    for _n in ('lp_cpl_v', 'lp_upl_v'):
+    for _n in ('lp_cpl_v', 'lp_upl_v', 'adm_show'):
         _v = globals().get(_n)
         if _v is not None: free.add(str(_v))
     st = ['!disabled'] if EDIT['on'] else ['disabled']
@@ -1775,6 +1793,17 @@ for _i in range(5):
     for _c, _x in enumerate(_w, 1): _x.grid(row=_i + 1, column=_c, padx=6, pady=3, sticky='w'); ADMIN_W.add(str(_x))
     d['w'] = _w
 _ADM = {'open': False}
+adm_show = tk.BooleanVar(value=False)
+
+
+def adm_show_apply():
+    on = adm_show.get() and _ADM['open']
+    for x in [_ae2] + [d['w'][1] for d in DCU]: x.config(show='' if on else '*')
+
+
+def adm_show_toggle():
+    if adm_show.get() and not _ADM['open']: adm_show.set(False); messagebox.showinfo('Login', 'Press \"Admin unlock\" first - only the Admin can see the passwords.')
+    adm_show_apply()
 
 
 def admin_apply():
@@ -1788,6 +1817,8 @@ def admin_apply():
     _le.state(['!readonly'] if on else ['readonly'])
     adm_state.set('Unlocked by the Admin - change the users, then press Save' if on else 'Locked - press Admin unlock to change anything')
     adm_btn.config(text='Lock' if on else 'Admin unlock')
+    if not on: adm_show.set(False)
+    adm_show_apply()
 
 
 def admin_toggle():
@@ -1827,6 +1858,7 @@ def dc_allowed(kind):
 _ab = tk.Frame(l1, bg='white'); _ab.pack(fill='x', pady=(10, 0))
 adm_btn = ttk.Button(_ab, text='Admin unlock', command=admin_toggle); adm_btn.pack(side='left')
 ttk.Button(_ab, text='Save', style='Primary.TButton', command=users_save).pack(side='left', padx=8)
+ttk.Checkbutton(_ab, text='Show passwords', variable=adm_show, style='Card.TCheckbutton', command=adm_show_toggle).pack(side='left', padx=(8, 0))
 tk.Label(_ab, textvariable=adm_state, bg='white', fg=MUTED, font=('Segoe UI', 9)).pack(side='left', padx=8)
 admin_apply()
 
@@ -4657,6 +4689,9 @@ def decibel_login_gate():
     win = tk.Toplevel(root); win.title('Leave Uploader - Sign in'); win.configure(bg=BG); win.resizable(False, False)
     try: win.iconphoto(True, *(_lp_icons or [logo]))
     except Exception: pass
+    try:
+        if LP_ICO: win.iconbitmap(LP_ICO)                                          # LP icon on the taskbar while the sign-in page is open
+    except Exception: pass
     W, H = 620, 560
     win.geometry(f'{W}x{H}+{max(0, (win.winfo_screenwidth() - W) // 2)}+{max(0, (win.winfo_screenheight() - H) // 3)}')
     res, tries = {'ok': False}, [0]
@@ -4677,21 +4712,26 @@ def decibel_login_gate():
     tk.Checkbutton(card, text='Show password', variable=show, bg='white', activebackground='white', fg=MUTED, font=('Segoe UI', 9), bd=0, highlightthickness=0,
                    command=lambda: e2.config(show='' if show.get() else '*')).pack(anchor='w')
     tk.Label(card, textvariable=err, font=('Segoe UI', 9), fg=ERROR_RED, bg='white', wraplength=400, justify='left').pack(anchor='w', pady=(8, 0))
+    def _nz(t):                                                                  # invisible characters / non-breaking spaces / full-width letters copied with an ID or password do not matter
+        import unicodedata
+        t = unicodedata.normalize('NFKC', str(t or '')).replace('\u00a0', ' ')
+        return ''.join(c for c in t if c not in '\u200b\u200c\u200d\u200e\u200f\ufeff').strip()
+
     def _go():
-        u, p = uid.get().strip(), pw.get()
+        u, p = _nz(uid.get()), _nz(pw.get())
         if not u or not p: err.set('Enter the User ID and the Password'); return
-        hit = next(((x, a) for x, a in [(adm, True)] + [(x, False) for x in cfg.get('dc_users', [])] if (x.get('id') or '').strip().lower() == u.lower()), None)
+        hit = next(((x, a) for x, a in [(adm, True)] + [(x, False) for x in cfg.get('dc_users', [])] if _nz(x.get('id')).lower() == u.lower()), None)
         if hit is None:
-            err.set('This User ID is not in the Login list (Sourcing tab > Login). Ask the Admin to add it.'); return
+            err.set(f'The User ID \"{u}\" is not in the Login list (Sourcing tab > Login). Ask the Admin to add it and press Save.'); return
         x, is_adm = hit; stored = x.get('pw') or ''
-        ok = stored == p or stored.strip() == p.strip()                           # a space copied with the password does not matter
+        ok = stored == pw.get() or _nz(stored) == p
         if not ok and is_adm and (check_password(p) or check_master(p)): ok = True   # way back in if the Admin password is forgotten: the program password
         if not ok:
             tries[0] += 1
             if tries[0] >= 5: win.destroy(); return                              # 5 wrong tries: the program closes
-            err.set(f'Wrong password for {x.get("id", "").strip()}  ({5 - tries[0]} tries left)'); pw.set(''); e2.focus_set(); return
-        if not is_adm and not x.get('active', True): err.set('This user is switched off by the Admin'); return
-        SESSION.update(id=x['id'].strip(), admin=is_adm); cfg['dc_user'], cfg['dc_pass'] = x['id'].strip(), stored; dc_user.set(x['id'].strip()); dc_pass.set(stored)
+            err.set(f'Wrong password for {x.get("id", "").strip()}  ({5 - tries[0]} tries left). The password must be the one saved in Sourcing > Login for this User ID.'); pw.set(''); e2.focus_set(); return
+        if not is_adm and not x.get('active', True): err.set('This user is switched off by the Admin (Active is not ticked)'); return
+        SESSION.update(id=x['id'].strip(), admin=is_adm); cfg['dc_user'], cfg['dc_pass'] = x['id'].strip(), stored.strip(); dc_user.set(x['id'].strip()); dc_pass.set(stored.strip())
         LIST['refused'] = None; res['ok'] = True; log(f'Signed in: {x["id"].strip()}' + (' (Admin)' if is_adm else '')); win.destroy()
     def go(_e=None):
         try: _go()
@@ -4723,3 +4763,4 @@ else:
 # build 2026-12-09 (Leave Posting: current date without WH record is uplifted; CPL rejections in the Leave Posting progress report; template + upload only while WH + LB are Updated; faster: parsed WH/LB cached, parallel Decibel check with page reuse, posting in chunks)
 # build 2026-12-09 (Sign-in page switched ON: the exe opens only after the Admin or one of the 5 users signs in; wrong ID / password / switched-off user = the program does not open)
 # build 2026-12-09 (Sourcing: third checkbox "Email" shows the Email settings - daily e-mail, sender account, Save / Check Gmail login / Send test / Send daily report now)
+# build 2026-12-09 (sign-in: tolerant compare + exact reason; Show passwords for the Admin; LP .ico written at start and used for every window / taskbar)
