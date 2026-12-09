@@ -4381,8 +4381,12 @@ def poll():
     root.after(500, poll)
 
 
+LOGIN_REQUIRED = False                                                           # False = the program opens directly, no sign-in page. True = only the Admin / users of Sourcing > Login can open it
+
+
 def decibel_login_gate():
     """Sign-in window shown when the exe opens, in the design of the exe. Only the Admin and the users written in Sourcing > Login can sign in."""
+    if not LOGIN_REQUIRED: return True                                           # sign-in page switched off for now
     adm = cfg.get('dc_admin_user') or {}
     if not adm.get('id') or not adm.get('pw'): return True                       # no Admin set up yet (first run): nothing to check
     win = tk.Toplevel(root); win.title('Leave Uploader - Sign in'); win.configure(bg=BG); win.resizable(False, False)
