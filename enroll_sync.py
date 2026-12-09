@@ -4408,18 +4408,25 @@ def decibel_login_gate():
     tk.Checkbutton(card, text='Show password', variable=show, bg='white', activebackground='white', fg=MUTED, font=('Segoe UI', 9), bd=0, highlightthickness=0,
                    command=lambda: e2.config(show='' if show.get() else '*')).pack(anchor='w')
     tk.Label(card, textvariable=err, font=('Segoe UI', 9), fg=ERROR_RED, bg='white', wraplength=400, justify='left').pack(anchor='w', pady=(8, 0))
-    def go(_e=None):
+    def _go():
         u, p = uid.get().strip(), pw.get()
         if not u or not p: err.set('Enter the User ID and the Password'); return
-        for x, is_adm in [(adm, True)] + [(x, False) for x in cfg.get('dc_users', [])]:
-            if (x.get('id') or '').lower() != u.lower(): continue
-            if not hmac.compare_digest((x.get('pw') or '').encode('utf-8'), p.encode('utf-8')): break
-            if not is_adm and not x.get('active', True): err.set('This user is switched off by the Admin'); return
-            SESSION.update(id=x['id'], admin=is_adm); cfg['dc_user'], cfg['dc_pass'] = x['id'], x['pw']; dc_user.set(x['id']); dc_pass.set(x['pw'])
-            LIST['refused'] = None; res['ok'] = True; log(f'Signed in: {x["id"]}' + (' (Admin)' if is_adm else '')); win.destroy(); return
-        tries[0] += 1
-        if tries[0] >= 5: win.destroy(); return                                  # 5 wrong tries: the program closes
-        err.set(f'Invalid User ID or Password ({5 - tries[0]} tries left)'); pw.set(''); e2.focus_set()
+        hit = next(((x, a) for x, a in [(adm, True)] + [(x, False) for x in cfg.get('dc_users', [])] if (x.get('id') or '').strip().lower() == u.lower()), None)
+        if hit is None:
+            err.set('This User ID is not in the Login list (Sourcing tab > Login). Ask the Admin to add it.'); return
+        x, is_adm = hit; stored = x.get('pw') or ''
+        ok = stored == p or stored.strip() == p.strip()                           # a space copied with the password does not matter
+        if not ok and is_adm and (check_password(p) or check_master(p)): ok = True   # way back in if the Admin password is forgotten: the program password
+        if not ok:
+            tries[0] += 1
+            if tries[0] >= 5: win.destroy(); return                              # 5 wrong tries: the program closes
+            err.set(f'Wrong password for {x.get("id", "").strip()}  ({5 - tries[0]} tries left)'); pw.set(''); e2.focus_set(); return
+        if not is_adm and not x.get('active', True): err.set('This user is switched off by the Admin'); return
+        SESSION.update(id=x['id'].strip(), admin=is_adm); cfg['dc_user'], cfg['dc_pass'] = x['id'].strip(), stored; dc_user.set(x['id'].strip()); dc_pass.set(stored)
+        LIST['refused'] = None; res['ok'] = True; log(f'Signed in: {x["id"].strip()}' + (' (Admin)' if is_adm else '')); win.destroy()
+    def go(_e=None):
+        try: _go()
+        except Exception as e: err.set(f'Sign-in error: {e}')                    # never fails silently
     bf_ = tk.Frame(card, bg='white'); bf_.pack(fill='x', pady=(14, 0))
     ttk.Button(bf_, text='Sign In', style='Primary.TButton', command=go).pack(side='right')
     ttk.Button(bf_, text='Exit', command=win.destroy).pack(side='right', padx=(0, 8))
