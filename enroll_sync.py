@@ -3649,10 +3649,14 @@ def lp_verify_rows(avc_rows, wh, hist, lb, rng, lberr=''):
         if d is None: rj('Date is not readable'); continue
         if (emp, d) in seen: rj('Duplicate row in the file (same employee + date)'); continue
         seen.add((emp, d))
-        if remark is None:
-            rj(f'No Record in WH report (WH report covers {rng[0]:%d-%b-%Y} to {rng[1]:%d-%b-%Y})' if d < rng[0] or d > rng[1] else 'No Record in WH report'); continue
-        if re.sub(r'[^a-z]', '', remark.lower()) not in ('absent', 'fulldayded'):
-            rj(f'Already Posted / Leave ({remark})' if LP_LEAVEISH.search(remark) else f'Not Applicable ({remark})'); continue
+        if d > date.today():                                                                          # FUTURE leave (date after today): the WH report has no Absent / Fullday Ded. status for it yet -> record + status checks are skipped, the leave goes to the uplift (an already posted leave is still rejected)
+            if remark and LP_LEAVEISH.search(remark): rj(f'Already Posted / Leave ({remark})'); continue
+            remark = remark or 'Future date'
+        else:
+            if remark is None:
+                rj(f'No Record in WH report (WH report covers {rng[0]:%d-%b-%Y} to {rng[1]:%d-%b-%Y})' if d < rng[0] or d > rng[1] else 'No Record in WH report'); continue
+            if re.sub(r'[^a-z]', '', remark.lower()) not in ('absent', 'fulldayded'):
+                rj(f'Already Posted / Leave ({remark})' if LP_LEAVEISH.search(remark) else f'Not Applicable ({remark})'); continue
         if lberr: rj(f'LB report: {lberr}'); continue
         if info is None: rj('Employee not found in the LB report'); continue
         if not info.get('idx'): rj('EmpIndex not found in the LB report'); continue                           # EmpIndex is a required backend column
@@ -4551,3 +4555,4 @@ else:
 # build 2026-11-28 (light dashboard: Unread Mails + 3 module boxes + Email Replies box; mail flies into a box, lid opens/closes, mail comes out and goes to Email Replies)
 # build 2026-11-29 (Roster Updating module: roster Excel from the mail -> tm_UploadRoster.aspx, Client = Service Tyres, Upload File)
 # build 2026-11-29 (Unread Mails: tick boxes + 5 box buttons; Processing / Completed above each box; Email Replies button = Reply All)
+# build 2026-12-09 (Leave Posting verification: a leave dated after today skips the WH record / status check and is uplifted)
