@@ -2950,7 +2950,19 @@ def ld_form(ses): return next((f for f in _dc_forms(ses.page) if _dc_name(f, 'dd
 
 
 def ld_lookup(ses, emp_id, leave_type, month, url=None):
-    """One search on the Leave Deletion page -> (rows of the leaves grid incl. its header row, note). Nothing is changed in Decibel."""
+    """One search on the Leave Deletion page -> (rows of the leaves grid incl. its header row, note). Nothing is changed in Decibel.
+    FAST: the session stays on the page between searches (no new page load / Company choice each time) and the same employee is not searched again.
+    If a reused page fails, the search is repeated once with a fresh page load."""
+    reuse = bool(getattr(ses, 'ld_ok', False)); ses.ld_ok = False
+    try: res = _ld_lookup(ses, emp_id, leave_type, month, url, reuse)
+    except LoginFailed: raise
+    except Exception:
+        if not reuse: raise
+        res = _ld_lookup(ses, emp_id, leave_type, month, url, False)
+    ses.ld_ok = True; return res
+
+
+def _ld_lookup(ses, emp_id, leave_type, month, url=None, reuse=False):
     url = url or LD_URL
 
     def dump(why):
@@ -2958,7 +2970,8 @@ def ld_lookup(ses, emp_id, leave_type, month, url=None):
             with open(os.path.join(APP, 'last_leavedel.html'), 'w', encoding='utf-8') as f: f.write(f'<!-- {why} -->\n{ses.page}')
         except OSError: pass
 
-    dc_enter(ses, url); st = {'f': ld_form(ses)}
+    if not reuse: dc_enter(ses, url); ses.ld_emp = None
+    st = {'f': ld_form(ses)}
     if st['f'] is None: dump('form not found'); raise ValueError('Leave Deletion page not recognised - saved as last_leavedel.html in the EnrollSync settings folder')
 
     def step(over=None, button=None, event=None):
@@ -2972,16 +2985,18 @@ def ld_lookup(ses, emp_id, leave_type, month, url=None):
     cv, on = next(((v, s) for v, tx, s in (sel['opts'] if sel else []) if CLIENT_RE.search(' '.join(tx.lower().split()))), (None, False))
     if cv is None: dump('client not in the list'); raise ValueError('company "Service Tyres Private Limited" not in the Company Name list')
     if not on: step({sel['n']: cv}, event=sel['n'])
-    f = st['f']                                                                                          # 2) Search Option = Employee ID, Keyword = ID, Search
-    so, sv = _dc_option(f, 'ddl_SearchOptions', text='employee id'); tb, btn = _dc_name(f, 'tb_SearchUser'), _dc_name(f, 'btn_Search')
-    if not (so and sv is not None and tb and btn): dump('search controls not found'); raise ValueError('Search Option / Keyword / Search button not found on the page')
-    step({so: sv, tb: str(emp_id)}, button=btn)
-    f = st['f']; en = _dc_name(f, 'wc_ddl_Employee')                                                    # 3) Employee list -> the found employee
-    sel = next((e for e in f['els'] if en and e.get('n') == en), None)
-    cands = [v for v, tx, _ in (sel['opts'] if sel else []) if v not in ('', '0')]
-    if not cands: return [], f'employee {emp_id} was not found by the search'
-    if len(cands) > 1: raise ValueError(f'the search for {emp_id} found {len(cands)} employees - not sure which one')
-    step({en: cands[0]}, event=en)
+    if not (reuse and getattr(ses, 'ld_emp', None) == str(emp_id)):                                      # same employee as the last search on this page: steps 2 + 3 are already done
+        ses.ld_emp = None
+        f = st['f']                                                                                      # 2) Search Option = Employee ID, Keyword = ID, Search
+        so, sv = _dc_option(f, 'ddl_SearchOptions', text='employee id'); tb, btn = _dc_name(f, 'tb_SearchUser'), _dc_name(f, 'btn_Search')
+        if not (so and sv is not None and tb and btn): dump('search controls not found'); raise ValueError('Search Option / Keyword / Search button not found on the page')
+        step({so: sv, tb: str(emp_id)}, button=btn)
+        f = st['f']; en = _dc_name(f, 'wc_ddl_Employee')                                                # 3) Employee list -> the found employee
+        sel = next((e for e in f['els'] if en and e.get('n') == en), None)
+        cands = [v for v, tx, _ in (sel['opts'] if sel else []) if v not in ('', '0')]
+        if not cands: return [], f'employee {emp_id} was not found by the search'
+        if len(cands) > 1: raise ValueError(f'the search for {emp_id} found {len(cands)} employees - not sure which one')
+        step({en: cands[0]}, event=en); ses.ld_emp = str(emp_id)
     f = st['f']; known = ('ddl_Client', 'ddl_SearchOptions', 'wc_ddl_Employee'); over = {}                # 4) Leave Type + Leave Search Date (month) + Get
     lt = next((e for e in f['els'] if e['t'] == 'select' and e.get('n') and not e['n'].endswith(known)), None)
     want = lu_norm(leave_type)
@@ -2994,7 +3009,8 @@ def ld_lookup(ses, emp_id, leave_type, month, url=None):
     get = next((e for e in f['els'] if e['t'] in ('submit', 'button') and e.get('n') and (e.get('v') or e.get('x') or '').strip().lower() == 'get'), None)
     if dt is None or get is None: dump('Leave Search Date / Get not found'); raise ValueError('Leave Search Date box or Get button not found - saved as last_leavedel.html')
     over[dt['n']] = month.strftime('%B, %Y')
-    step(over, button=get['n']); dump(f'search {emp_id} {leave_type} {month:%B %Y}')
+    step(over, button=get['n'])
+    if not getattr(ses, 'bulk', False): dump(f'search {emp_id} {leave_type} {month:%B %Y}')
     alerts = ' | '.join(htmllib.unescape(m[1]).strip() for m in re.findall(r"alert\(\s*(['\"])(.*?)\1\s*\)", ses.page, re.S))
     m = re.search(r'<table\b[^>]*id="gv_Deletions".*?</table>', ses.page, re.S | re.I)
     if not m: return [], 'no leaves list on the page after Get' + (f' ({alerts})' if alerts else '')
@@ -3002,17 +3018,56 @@ def ld_lookup(ses, emp_id, leave_type, month, url=None):
     return rows, alerts
 
 
-def ld_run(items, manual=True):
-    """items = [(employee ID, leave type or '', first day of a month)] -> [((emp, type, month), rows, note)] with ONE login for all of them."""
+def lp_workers():
+    """How many Decibel lookups run at the same time after a Leave Posting (config.json key \"lp_workers\", default 5; 1 = one by one like before)."""
+    try: return max(1, min(12, int(cfg.get('lp_workers') or 5)))
+    except (TypeError, ValueError): return 5
+
+
+def ld_run(items, manual=True, workers=1):
+    """items = [(employee ID, leave type or '', first day of a month)] -> [((emp, type, month), rows, note)] (same order as items).
+    workers = 1: ONE login, one search after the other. workers > 1: that many logins work in parallel, every employee stays with ONE worker (so his searches are done together);
+    searches that failed in the parallel run are repeated one by one at the end, so a busy server never turns into a false rejection."""
     who = (cfg.get('dc_user', ''), cfg.get('dc_pass', ''))
     if not all(who): raise ValueError('enter the Decibel User ID and Password in the Login section (Sourcing tab)')
     if not manual and LIST.get('refused') == who: raise LoginFailed('this Decibel login was refused earlier - correct it in the Login section (Sourcing tab)')
-    ses = DcSession(*who); ses.timeout = 180; out = []
-    for emp, lt, mo in items:
+    items = list(items); n = len(items); out = [None] * n
+
+    def one(ses, i):
+        emp, lt, mo = items[i]
         try: rows, note = ld_lookup(ses, emp, lt, mo)
         except LoginFailed: raise
         except Exception as e: rows, note = [], f'failed: {e}'
-        out.append(((emp, lt, mo), rows, note))
+        out[i] = ((emp, lt, mo), rows, note)
+
+    workers = max(1, min(int(workers or 1), 12, n or 1))
+    if workers == 1:
+        ses = DcSession(*who); ses.timeout = 180
+        for i in range(n): one(ses, i)
+        return out
+    groups = {}
+    for i in sorted(range(n), key=lambda i: (str(items[i][0]), items[i][2], str(items[i][1]))): groups.setdefault(str(items[i][0]), []).append(i)
+    buckets = [[] for _ in range(workers)]
+    for idxs in sorted(groups.values(), key=len, reverse=True): min(buckets, key=len).extend(idxs)
+    lock, done = threading.Lock(), [0]
+
+    def work(bucket):
+        ses = DcSession(*who); ses.timeout = 180; ses.bulk = True; dead = None
+        for i in bucket:
+            if dead is None:
+                try: one(ses, i)
+                except LoginFailed as e: dead = str(e)                                                  # this worker could not log in: its rest is left to the one-by-one pass
+            with lock:
+                done[0] += 1
+                if done[0] % 50 == 0 or done[0] == n: log(f'Leave Posting [Decibel check] {done[0]} / {n} lookups done ({workers} parallel)')
+    ts = [threading.Thread(target=work, args=(b,), daemon=True) for b in buckets if b]
+    for t in ts: t.start()
+    for t in ts: t.join()
+    bad = [i for i in range(n) if out[i] is None or str(out[i][2]).startswith('failed:')]
+    if bad:
+        log(f'Leave Posting [Decibel check] {len(bad)} lookup(s) did not work in parallel - repeating them one by one')
+        ses = DcSession(*who); ses.timeout = 180
+        for i in bad: one(ses, i)
     return out
 
 
@@ -3478,21 +3533,33 @@ def lp_lu_row(avc):
 
 
 def lp_stage3(rows):
-    """Thread: post the AVC rows to LeaveUplift, then look them up in Decibel (read only)."""
+    """Thread: post the AVC rows to LeaveUplift (in chunks of cfg 'lu_chunk', default 400 rows, so a big file never runs into the page time-out), then look them up in Decibel (read only, in parallel)."""
+    try: chunk = max(50, int(cfg.get('lu_chunk') or 400))
+    except (TypeError, ValueError): chunk = 400
+    parts, res_parts, failed = [rows[i:i + chunk] for i in range(0, len(rows), chunk)], [], set()
     with LU_LOCK:
-        try: ok, msg = lu_post(rows, manual=True)
-        except Exception as e: ok, msg = False, str(e)
-    log('Leave Posting [LeaveUplift] rows sent: ' + ' || '.join(' | '.join(map(str, r)) for r in rows)[:1500])
-    lu_log('leave', LP_STATE['file'], len(rows), ok, msg); log(f'Leave Posting [LeaveUplift] {len(rows)} row(s) from "{LP_STATE["file"]}": ' + {True: 'POSTED', False: 'FAILED', None: 'NOT CONFIRMED'}[ok] + f' - {msg}')
+        for pi, part in enumerate(parts):
+            try: ok, msg = lu_post(part, manual=True)
+            except Exception as e: ok, msg = False, str(e)
+            res_parts.append((ok, msg)); tag = f' (part {pi + 1} / {len(parts)})' if len(parts) > 1 else ''
+            log('Leave Posting [LeaveUplift] rows sent' + tag + ': ' + ' || '.join(' | '.join(map(str, r)) for r in part)[:1500])
+            lu_log('leave', LP_STATE['file'] + tag, len(part), ok, msg); log(f'Leave Posting [LeaveUplift] {len(part)} row(s) from "{LP_STATE["file"]}"{tag}: ' + {True: 'POSTED', False: 'FAILED', None: 'NOT CONFIRMED - check the result in Decibel'}[ok] + f' - {msg}')
+            if ok is False: failed.update(range(pi * chunk, pi * chunk + len(part)))
+    oks = [o for o, _ in res_parts]
+    ok = False if all(o is False for o in oks) else True if all(o is True for o in oks) else None
+    msg = res_parts[0][1] if len(res_parts) == 1 else f'{len(parts)} parts: ' + ' | '.join(f'{i + 1}: {m}'[:120] for i, (_, m) in enumerate(res_parts))
     LP_Q.put(('posted', ok, msg))
     if ok is False: return
+    fail_msg = next((m for o, m in res_parts if o is False), '')
     try:
         ln = lambda t: LP_TYPES.get(str(t).strip(), t)                                                 # code 9 -> 'Compensatory Leave' (name shown in the Decibel Leave Type list)
-        with LD_LOCK: res = ld_run(ld_items([[*r[:2], ln(r[2]), lp_date(r[3]), lp_date(r[4]), *r[5:]] for r in rows]), manual=True)
+        look = [r for i, r in enumerate(rows) if i not in failed]
+        with LD_LOCK: res = ld_run(ld_items([[*r[:2], ln(r[2]), lp_date(r[3]), lp_date(r[4]), *r[5:]] for r in look]), manual=True, workers=lp_workers())
     except Exception as e: LP_Q.put(('verified', None, str(e))); return
     out = []
-    for r in rows:
+    for i, r in enumerate(rows):
         d1 = d2 = lp_date(r[3]) or parse_date(r[3]); found, note = False, ''
+        if i in failed: out.append((False, f'Posting failed: {fail_msg}'[:300])); continue                 # its part was not posted at all
         if d1 is None: out.append((False, 'Date is not readable')); continue
         for (emp, lt, _mo), grid, nt in res:
             if emp != r[1] or lt != LP_TYPES.get(str(r[2]).strip(), r[2]): continue
@@ -3544,10 +3611,27 @@ def _lp_read_table(path, need):
     return head, rows
 
 
+_LP_CACHE, _LP_LOCK = {}, threading.Lock()
+
+
+def _lp_cached(kind, p, build):
+    """The WH / LB report is read and parsed ONCE per downloaded file (same path + time + size) - every next upload uses the parsed data (the WH file is ~30 MB)."""
+    try: st = os.stat(p); key = (p, st.st_mtime, st.st_size)
+    except OSError: return build()
+    with _LP_LOCK:
+        c = _LP_CACHE.get(kind)
+        if c and c[0] == key: return c[1]
+        v = build(); _LP_CACHE[kind] = (key, v); return v
+
+
 def lp_load_wh():
-    """WH report -> ({(emp, date): remark}, {emp: {'cl': set(dates), 'slcl': set(dates)}}, (first date, last date))."""
     p = report_file('WH')
     if not p: raise ValueError('the WH report is not downloaded yet (Sourcing tab -> Work Hour report)')
+    return _lp_cached('WH', p, lambda: _lp_load_wh(p))
+
+
+def _lp_load_wh(p):
+    """WH report -> ({(emp, date): remark}, {emp: {'cl': set(dates), 'slcl': set(dates)}}, (first date, last date))."""
     head, rows = _lp_read_table(p, ('emp id', 'attendance date', 'remarks'))
     ci, cd, cr = (next(i for i, x in enumerate(head) if w in x) for w in ('emp id', 'attendance date', 'remarks'))
     wh, hist, lo, hi = {}, {}, None, None
@@ -3588,10 +3672,14 @@ def lp_merge_head(head, rows):
 
 
 def lp_load_lb():
-    """LB report -> {emp: {'join': date, 'CL': n, 'SL': n, 'AL': n, 'CPL': n}} + a note with the columns that were used (so a wrong guess is visible in the log).
-    Wide report (one column per leave type) and long report (Leave Type + Balance columns) are both understood."""
     p = report_file('LB')
     if not p: raise ValueError('the LB report is not downloaded yet (Sourcing tab -> Leave Balance report)')
+    return _lp_cached('LB', p, lambda: _lp_load_lb(p))
+
+
+def _lp_load_lb(p):
+    """LB report -> {emp: {'join': date, 'CL': n, 'SL': n, 'AL': n, 'CPL': n}} + a note with the columns that were used (so a wrong guess is visible in the log).
+    Wide report (one column per leave type) and long report (Leave Type + Balance columns) are both understood."""
     head, rows = _lp_read_table(p, ('emp id',)); head, rows = lp_merge_head(head, rows)
     ci = next(i for i, x in enumerate(head) if x == 'emp id' or 'emp id' in x)
     cx = next((i for i, x in enumerate(head) if x in ('emp index', 'employee index', 'empindex', 'employeeindex')), None)
@@ -3649,9 +3737,11 @@ def lp_verify_rows(avc_rows, wh, hist, lb, rng, lberr=''):
         if d is None: rj('Date is not readable'); continue
         if (emp, d) in seen: rj('Duplicate row in the file (same employee + date)'); continue
         seen.add((emp, d))
-        if d > date.today():                                                                          # FUTURE leave (date after today): the WH report has no Absent / Fullday Ded. status for it yet -> record + status checks are skipped, the leave goes to the uplift (an already posted leave is still rejected)
+        today = date.today()
+        if d > today:                                                                                 # FUTURE leave (date after today): the WH report has no Absent / Fullday Ded. status for it yet -> record + status checks are skipped, the leave goes to the uplift (an already posted leave is still rejected)
             if remark and LP_LEAVEISH.search(remark): rj(f'Already Posted / Leave ({remark})'); continue
             remark = remark or 'Future date'
+        elif d == today and remark is None: remark = 'No record (current date)'                      # CURRENT date and the WH report has no record for it yet -> the leave goes to the uplift
         else:
             if remark is None:
                 rj(f'No Record in WH report (WH report covers {rng[0]:%d-%b-%Y} to {rng[1]:%d-%b-%Y})' if d < rng[0] or d > rng[1] else 'No Record in WH report'); continue
@@ -3770,7 +3860,24 @@ lp_file = tk.Label(lp_bar, text='No file chosen', font=('Segoe UI', 9), fg=MUTED
 def lp_say(text, fg=MUTED): log(f'Leave Posting: {text}')                                      # progress / result messages go to the log only, not on the dashboard
 
 
+def lp_reports_ready():
+    """(True, []) only while BOTH the Work Hour and the Leave Balance report show 'Updated' on the Status Board; else (False, [names that are not ready])."""
+    bad = []
+    for k, n in BOARD_ROWS:
+        try: ok = status_row(k)[3] == 'Updated'
+        except Exception: ok = False
+        if not ok: bad.append(n)
+    return not bad, bad
+
+
+def lp_gate_ok():
+    ok, bad = lp_reports_ready()
+    if not ok: messagebox.showwarning('Leave Posting', 'The template can be downloaded and a file can be uploaded only after the Work Hour and Leave Balance reports are Updated.\n\nNot ready: ' + ', '.join(bad) + '\n\nSee Sourcing tab -> Status Board (use \"Run reports now\" if needed).', parent=root)
+    return ok
+
+
 def lp_template():
+    if not lp_gate_ok(): return
     path = filedialog.asksaveasfilename(parent=root, title='Save the template', defaultextension='.xlsx', initialfile='Leave Posting Template.xlsx', filetypes=[('Excel', '*.xlsx')])
     if not path: return
     try: lp_write_template(path)
@@ -3811,13 +3918,15 @@ def lp_open_out(_e=None):
         except Exception: pass
 
 
-ttk.Button(lp_bar, text='Download Template', command=lp_template).pack(side='left')
+lp_tpl_btn = ttk.Button(lp_bar, text='Download Template', command=lp_template); lp_tpl_btn.pack(side='left')
 lp_xl_btn = ttk.Button(lp_bar, text='Export to Excel', command=lp_export_grid); lp_xl_btn.state(['disabled'])                # not packed = not shown
 ttk.Button(lp_bar, text='\u21bb Refresh', command=lambda: lp_refresh()).pack(side='left', padx=(10, 0))
 lp_cpl_v, lp_upl_v = tk.BooleanVar(value=True), tk.BooleanVar(value=True)                              # which parts of the process run for the next template
 ttk.Checkbutton(lp_bar, text='CPL Balance', variable=lp_cpl_v, style='Card.TCheckbutton').pack(side='left', padx=(18, 0))
 ttk.Checkbutton(lp_bar, text='Leave Posting', variable=lp_upl_v, style='Card.TCheckbutton').pack(side='left', padx=(10, 0))
 lp_choose_btn = ttk.Button(lp_bar, text='Choose File', style='Primary.TButton', command=lambda: lp_choose()); lp_choose_btn.pack(side='right'); lp_file.pack(side='right', padx=(0, 10))
+lp_gate_lbl = tk.Label(lp_bar, text='', font=('Segoe UI', 9, 'bold'), fg=ERROR_RED, bg=BG); lp_gate_lbl.pack(side='left', padx=(18, 0))
+lp_gate = {'ok': None}
 lp_out = tk.Label(lp_in, text='', font=('Segoe UI', 9), fg=MUTED, bg=BG, anchor='w', justify='left', wraplength=1000); lp_out.bind('<Button-1>', lp_open_out)
 tk.Frame(lp_in, bg=LINE, height=1).pack(fill='x', padx=14, pady=(2, 6))
 lp_grid_f = tk.Frame(lp_in, bg=BG); lp_grid_f.pack(fill='both', expand=True, padx=8, pady=(0, 12))
@@ -3857,7 +3966,15 @@ def lp_leave_report():
     """Progress report of Leave Posting: posted + rejected leaves, SHORT status + the Remarks that were sent to LeaveUplift."""
     rem = lambda v: LP_REM.get((norm(v[0]), lp_date(v[1])), '')
     out = [v[:4] + [lp_short(LP_LV_ST.get(v[4], v[4])), rem(v), '', ''] for v in LP3.rows()]
-    return out + [v[:4] + [lp_short(v[6]), rem(v), v[4], v[5]] for v in LP4.rows()]
+    out += [v[:4] + [lp_short(v[6]), rem(v), v[4], v[5]] for v in LP4.rows()]
+    have = {(norm(v[0]), v[1]) for v in LP4.rows() if str(v[3]) == 'Compensatory Leave' and 'cpl balance not opened' in str(v[6]).lower()}          # these are in the list above already
+    for v, f in zip(LP2.rows(), (x[2] for x in LP2.items.values())):                                  # CPL rejections of the CPL Balance step (OT not found / already posted / save failed ...): f = [Emp ID, Leave Type, Leave Date, OT Date, Reason]
+        ok_f = bool(f) and len(f) > 4
+        ld = lp_date(f[2]) if ok_f else None; ld_s = ld.strftime('%d-%b-%Y') if ld else v[1]
+        if (norm(v[0]), ld_s) in have: continue
+        od = lp_date(f[3]) if ok_f else None
+        out.append([v[0], ld_s, ld_s, 'Compensatory Leave', lp_short(v[4]), f'CPL against OT {od:%d-%b-%Y}' if od else '', '', ''])
+    return out
 
 
 def lp_download_report(kind):
@@ -3909,6 +4026,7 @@ def lp_refresh():
 
 
 def lp_choose():
+    if not lp_gate_ok(): return
     if LP_STATE['busy']: messagebox.showinfo('Leave Posting', 'The last file is still being processed - please wait.', parent=root); return
     path = filedialog.askopenfilename(parent=root, title='Choose the filled template', filetypes=[('Excel', '*.xlsx *.xls *.xlsm'), ('Excel / CSV', '*.xlsx *.xls *.xlsm *.csv'), ('All files', '*.*')])
     if not path: return
@@ -4017,12 +4135,29 @@ def lp_handle(m):
         lp_say(f'Done: {good} uplifted, {bad} rejected in verification.', GREEN if not bad else INK)
 
 
+def lp_gate_refresh():
+    """Download Template + Choose File stay disabled until the WH and LB reports are both 'Updated'; when they become ready the parsed data is prepared in the background (faster first upload)."""
+    ok, bad = lp_reports_ready()
+    if ok == lp_gate['ok']: return
+    lp_gate['ok'] = ok
+    for b in (lp_tpl_btn, lp_choose_btn): b.state(['!disabled'] if ok else ['disabled'])
+    lp_gate_lbl.config(text='' if ok else 'Waiting for the reports to be Updated: ' + ', '.join(bad))
+    if ok:
+        def pre():
+            for f in (lp_load_wh, lp_load_lb):
+                try: f()
+                except Exception: pass
+        threading.Thread(target=pre, daemon=True).start()
+
+
 def lp_poll():
     try:
         while True: lp_handle(LP_Q.get_nowait())
     except queue.Empty: pass
     except Exception as e: LP_STATE['busy'] = False; log(f'Leave Posting Dashboard: {e}')
     try: lp_update_cards()
+    except Exception: pass
+    try: lp_gate_refresh()
     except Exception: pass
     root.after(400, lp_poll)
 
@@ -4556,3 +4691,4 @@ else:
 # build 2026-11-29 (Roster Updating module: roster Excel from the mail -> tm_UploadRoster.aspx, Client = Service Tyres, Upload File)
 # build 2026-11-29 (Unread Mails: tick boxes + 5 box buttons; Processing / Completed above each box; Email Replies button = Reply All)
 # build 2026-12-09 (Leave Posting verification: a leave dated after today skips the WH record / status check and is uplifted)
+# build 2026-12-09 (Leave Posting: current date without WH record is uplifted; CPL rejections in the Leave Posting progress report; template + upload only while WH + LB are Updated; faster: parsed WH/LB cached, parallel Decibel check with page reuse, posting in chunks)
