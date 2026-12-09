@@ -1300,7 +1300,7 @@ def _walk(w):
 
 
 def apply_lock():
-    try: free = {str(mt_box), str(mt_n), str(mt_save), str(dash_on), str(src_show), str(src_login)}                                                               # the report date filters only choose what to look at
+    try: free = {str(mt_box), str(mt_n), str(mt_save), str(dash_on), str(src_show), str(src_login), str(src_email)}                                                               # the report date filters only choose what to look at
     except NameError: free = set()
     for _n in ('lp_cpl_v', 'lp_upl_v'):
         _v = globals().get(_n)
@@ -1723,18 +1723,20 @@ mt_run.config(command=run_mail_test); mt_poll()
 
 # ================================================================ Verification Reports tab: Employee list + Work Hour + Leave Balance reports with an automatic timer, then punch logs
 REP_DIR_DEFAULT = os.path.join(APP, 'Reports')
-# ---- two checkboxes on top: "Login" and "Verification reports". Ticked = that portion is shown, not ticked = hidden
+# ---- three checkboxes on top: "Login", "Verification reports" and "Email". Ticked = that portion is shown, not ticked = hidden
 src_top = tk.Frame(br, bg=BG); src_top.pack(fill='x', padx=12, pady=(10, 0))
-src_login, src_show = tk.BooleanVar(value=False), tk.BooleanVar(value=False)
+src_login, src_show, src_email = tk.BooleanVar(value=False), tk.BooleanVar(value=False), tk.BooleanVar(value=False)
 ttk.Checkbutton(src_top, text='Login', variable=src_login, style='Card.TCheckbutton', command=lambda: src_layout()).pack(side='left', padx=(0, 26))
-ttk.Checkbutton(src_top, text='Verification reports', variable=src_show, style='Card.TCheckbutton', command=lambda: src_layout()).pack(side='left')
+ttk.Checkbutton(src_top, text='Verification reports', variable=src_show, style='Card.TCheckbutton', command=lambda: src_layout()).pack(side='left', padx=(0, 26))
+ttk.Checkbutton(src_top, text='Email', variable=src_email, style='Card.TCheckbutton', command=lambda: src_layout()).pack(side='left')
 l1o, l1 = make_card(br, 'Decibel Login  (Admin + up to 5 users)')                # shown only while "Login" is ticked
 v1o, v1 = make_card(br, 'Verification reports  (Decibel links)')                   # shown only while "Verification reports" is ticked
+em_f = tk.Frame(br, bg=BG)                                                           # the Email settings (built further down) - shown only while "Email" is ticked
 
 
 def src_layout():
     prev = src_top
-    for on, card in ((src_login.get(), l1o), (src_show.get(), v1o), (src_show.get(), t1o)):
+    for on, card in ((src_login.get(), l1o), (src_show.get(), v1o), (src_show.get(), t1o), (src_email.get(), em_f)):
         card.pack_forget()
         if on: card.pack(fill='x', padx=12, pady=(6, 6), after=prev); prev = card
     try:                                                                         # the Status Board (bottom of the tab) follows the "Verification reports" tick too
@@ -4193,14 +4195,14 @@ root.after(800, lp_poll)
 
 
 # ================================================================ Email tab
-e1o, e1 = make_card(bm, 'Automatic daily e-mail'); e1o.pack(fill='x', padx=12, pady=(10, 6))
+e1o, e1 = make_card(em_f, 'Automatic daily e-mail'); e1o.pack(fill='x', pady=(0, 6))
 ttk.Checkbutton(e1, text='Send the daily punch logs + report files by e-mail automatically', variable=mail_on, style='Card.TCheckbutton').pack(anchor='w')
 er = tk.Frame(e1, bg='white'); er.pack(fill='x', pady=(10, 4))
 lbl(er, 'Send to (e-mail address)', fg=INK, font=FB, width=24, anchor='w').pack(side='left'); ttk.Entry(er, textvariable=mail_to).pack(side='left', fill='x', expand=True)
 note(e1, 'Several addresses: separate them with a comma. Empty = the report is sent to the sender e-mail itself.').pack(anchor='w')
 et = tk.Frame(e1, bg='white'); et.pack(fill='x', pady=4)
 lbl(et, 'Send every day at', width=24, anchor='w').pack(side='left'); ttk.Entry(et, textvariable=mail_time, width=8, justify='center').pack(side='left'); lbl(et, '  (24-hour, e.g. 20:00)').pack(side='left')
-e2o, e2 = make_card(bm, 'Sender account  (the e-mail the reports are sent FROM)'); e2o.pack(fill='x', padx=12, pady=6)
+e2o, e2 = make_card(em_f, 'Sender account  (the e-mail the reports are sent FROM)'); e2o.pack(fill='x', pady=6)
 for text, var, wd, show in (('SMTP server', mail_server, 28, ''), ('Port', mail_port, 8, ''), ('Sender e-mail', mail_user, 34, ''), ('Password', mail_pass, 30, '*')):
     rr = tk.Frame(e2, bg='white'); rr.pack(fill='x', pady=2); lbl(rr, text, width=24, anchor='w').pack(side='left'); en = ttk.Entry(rr, textvariable=var, width=wd, show=show); en.pack(side='left')
     if text == 'Password': mail_pw = en; ttk.Checkbutton(rr, text='Show', style='Card.TCheckbutton', command=lambda: mail_pw.config(show='' if mail_pw.cget('show') else '*')).pack(side='left', padx=12)
@@ -4274,12 +4276,12 @@ def mail_loop():
         except Exception as e: log(f'E-mail timer: {e}')
 
 
-eb = tk.Frame(bm, bg=BG); eb.pack(fill='x', padx=12, pady=8)
+eb = tk.Frame(em_f, bg=BG); eb.pack(fill='x', pady=8)
 ttk.Button(eb, text='Save', style='Primary.TButton', command=save_mail).pack(side='left')
 ttk.Button(eb, text='Check Gmail login', command=lambda: save() and threading.Thread(target=check_gmail, daemon=True).start()).pack(side='left', padx=8)
 ttk.Button(eb, text='Send test e-mail', command=lambda: save() and threading.Thread(target=send_test, daemon=True).start()).pack(side='left', padx=8)
 ttk.Button(eb, text='Send daily report now', command=lambda: save() and threading.Thread(target=send_daily, daemon=True).start()).pack(side='left')
-mstat = tk.StringVar(); tk.Label(bm, textvariable=mstat, bg=BG, fg=INK, font=FN).pack(anchor='w', padx=14)
+mstat = tk.StringVar(); tk.Label(em_f, textvariable=mstat, bg=BG, fg=INK, font=FN).pack(anchor='w', padx=2)
 
 # ---- Status Board (bottom of the Verification Reports tab): when Employee list / WH / LB were last updated + tick / cross + the reason
 BOARD_ROWS = (('WH', 'Work Hour Report'), ('LB', 'Leave Balance Report'))
@@ -4644,12 +4646,12 @@ def poll():
     root.after(500, poll)
 
 
-LOGIN_REQUIRED = False                                                           # False = the program opens directly, no sign-in page. True = only the Admin / users of Sourcing > Login can open it
+LOGIN_REQUIRED = True                                                            # True = the sign-in page comes first; only the Admin / users of Sourcing > Login (and only if Active) can open the program
 
 
 def decibel_login_gate():
     """Sign-in window shown when the exe opens, in the design of the exe. Only the Admin and the users written in Sourcing > Login can sign in."""
-    if not LOGIN_REQUIRED: return True                                           # sign-in page switched off for now
+    if not LOGIN_REQUIRED: return True                                           # (kept for testing only - the release has LOGIN_REQUIRED = True)
     adm = cfg.get('dc_admin_user') or {}
     if not adm.get('id') or not adm.get('pw'): return True                       # no Admin set up yet (first run): nothing to check
     win = tk.Toplevel(root); win.title('Leave Uploader - Sign in'); win.configure(bg=BG); win.resizable(False, False)
@@ -4719,3 +4721,5 @@ else:
 # build 2026-11-29 (Unread Mails: tick boxes + 5 box buttons; Processing / Completed above each box; Email Replies button = Reply All)
 # build 2026-12-09 (Leave Posting verification: a leave dated after today skips the WH record / status check and is uplifted)
 # build 2026-12-09 (Leave Posting: current date without WH record is uplifted; CPL rejections in the Leave Posting progress report; template + upload only while WH + LB are Updated; faster: parsed WH/LB cached, parallel Decibel check with page reuse, posting in chunks)
+# build 2026-12-09 (Sign-in page switched ON: the exe opens only after the Admin or one of the 5 users signs in; wrong ID / password / switched-off user = the program does not open)
+# build 2026-12-09 (Sourcing: third checkbox "Email" shows the Email settings - daily e-mail, sender account, Save / Check Gmail login / Send test / Send daily report now)
