@@ -2725,7 +2725,22 @@ _LU_BAD = ('error', 'invalid', 'failed', 'not found', 'already', 'cannot', 'can 
 _LU_GOOD = ('success', 'posted', 'uploaded', 'saved', 'inserted', 'updated', 'processed', 'completed')
 
 
-def lu_post(rows, url=None, manual=True):
+def lu_echo_rows(page):
+    """The list that LeaveUplift.aspx shows under 'Successfully Posted..' (EmployeeIndex, EmployeeId, LeaveType, FromDate ...) -> [(employee id, from date)]."""
+    out = []
+    for m in re.finditer(r'<table\b(?:(?!<table\b).)*?</table>', page, re.S | re.I):                  # innermost tables only
+        if 'employeeid' not in re.sub(r'[^a-z]', '', m.group(0).lower()): continue
+        h = _Html(); h.feed(m.group(0)); rows = [r for r in h.rows if any(r)]
+        if len(rows) < 2: continue
+        head = [re.sub(r'[^a-z]', '', str(c).lower()) for c in rows[0]]
+        if 'employeeid' not in head or 'fromdate' not in head: continue
+        ie, ifd = head.index('employeeid'), head.index('fromdate')
+        for r in rows[1:]:
+            if len(r) > max(ie, ifd) and lp_date(r[ifd]): out.append((str(r[ie]).strip(), lp_date(r[ifd])))
+    return out
+
+
+def lu_post(rows, url=None, manual=True, echo=None):
     """The LeaveUplift page itself: log in, Client = Service Tyres, paste the rows into the box, press Post -> (ok, page message).
     ok = True (page says success) / False (page says error) / None (the page gave no clear answer - look at last_leaveuplift.html)."""
     url, who = url or LU_URL, (cfg.get('dc_user', ''), cfg.get('dc_pass', ''))
@@ -2788,6 +2803,9 @@ def lu_post(rows, url=None, manual=True):
             return None, f'Connection dropped while posting ({e}) - not resent (could double-post); checking in Decibel whether the leaves were saved'
         raise
     dump(f'{len(rows)} row(s) posted')
+    if echo is not None:
+        try: echo.extend(lu_echo_rows(ses.page))
+        except Exception: pass
     alerts = [htmllib.unescape(m[1]).strip() for m in re.findall(r"alert\(\s*(['\"])(.*?)\1\s*\)", ses.page, re.S)]          # ASP.NET often answers with a JavaScript alert
     new = [s for s in re.split(r'(?<=[.!?])\s+', _dc_plain(ses.page)) if s and s not in before]
     msg = ' | '.join(alerts + new)[:400] or 'the page showed no message (see last_leaveuplift.html)'
@@ -3536,11 +3554,13 @@ def lp_stage3(rows):
     """Thread: post the AVC rows to LeaveUplift (in chunks of cfg 'lu_chunk', default 400 rows, so a big file never runs into the page time-out), then look them up in Decibel (read only, in parallel)."""
     try: chunk = max(50, int(cfg.get('lu_chunk') or 400))
     except (TypeError, ValueError): chunk = 400
-    parts, res_parts, failed = [rows[i:i + chunk] for i in range(0, len(rows), chunk)], [], set()
+    parts, res_parts, failed, echoed = [rows[i:i + chunk] for i in range(0, len(rows), chunk)], [], set(), set()
     with LU_LOCK:
         for pi, part in enumerate(parts):
-            try: ok, msg = lu_post(part, manual=True)
+            echo = []
+            try: ok, msg = lu_post(part, manual=True, echo=echo)
             except Exception as e: ok, msg = False, str(e)
+            if ok is True: echoed.update(echo)                                                         # Decibel itself listed these rows under 'Successfully Posted..'
             res_parts.append((ok, msg)); tag = f' (part {pi + 1} / {len(parts)})' if len(parts) > 1 else ''
             log('Leave Posting [LeaveUplift] rows sent' + tag + ': ' + ' || '.join(' | '.join(map(str, r)) for r in part)[:1500])
             lu_log('leave', LP_STATE['file'] + tag, len(part), ok, msg); log(f'Leave Posting [LeaveUplift] {len(part)} row(s) from "{LP_STATE["file"]}"{tag}: ' + {True: 'POSTED', False: 'FAILED', None: 'NOT CONFIRMED - check the result in Decibel'}[ok] + f' - {msg}')
@@ -3553,13 +3573,17 @@ def lp_stage3(rows):
     fail_msg = next((m for o, m in res_parts if o is False), '')
     try:
         ln = lambda t: LP_TYPES.get(str(t).strip(), t)                                                 # code 9 -> 'Compensatory Leave' (name shown in the Decibel Leave Type list)
-        look = [r for i, r in enumerate(rows) if i not in failed]
+        keyof = lambda r: (str(r[1]).strip(), lp_date(r[3]))
+        confirmed = set() if str(cfg.get('lp_check') or 'echo').lower() == 'full' else echoed       # cfg 'lp_check' = 'full' -> every leave is searched in Decibel as before
+        look = [r for i, r in enumerate(rows) if i not in failed and keyof(r) not in confirmed]
+        log(f'Leave Posting [Decibel check] {sum(1 for i, r in enumerate(rows) if i not in failed and keyof(r) in confirmed)} row(s) confirmed by the Decibel "Successfully Posted" list, {len(look)} row(s) searched in Decibel')
         with LD_LOCK: res = ld_run(ld_items([[*r[:2], ln(r[2]), lp_date(r[3]), lp_date(r[4]), *r[5:]] for r in look]), manual=True, workers=lp_workers())
     except Exception as e: LP_Q.put(('verified', None, str(e))); return
     out = []
     for i, r in enumerate(rows):
         d1 = d2 = lp_date(r[3]) or parse_date(r[3]); found, note = False, ''
         if i in failed: out.append((False, f'Posting failed: {fail_msg}'[:300])); continue                 # its part was not posted at all
+        if keyof(r) in confirmed: out.append((True, '')); continue                                         # listed by Decibel itself after the Post
         if d1 is None: out.append((False, 'Date is not readable')); continue
         for (emp, lt, _mo), grid, nt in res:
             if emp != r[1] or lt != LP_TYPES.get(str(r[2]).strip(), r[2]): continue
@@ -3871,9 +3895,8 @@ def lp_reports_ready():
 
 
 def lp_gate_ok():
-    ok, bad = lp_reports_ready()
-    if not ok: messagebox.showwarning('Leave Posting', 'The template can be downloaded and a file can be uploaded only after the Work Hour and Leave Balance reports are Updated.\n\nNot ready: ' + ', '.join(bad) + '\n\nSee Sourcing tab -> Status Board (use \"Run reports now\" if needed).', parent=root)
-    return ok
+    """Silent: the buttons are disabled while the reports are not Updated (no message, no red text); this is only a second guard."""
+    return lp_reports_ready()[0]
 
 
 def lp_template():
@@ -3925,7 +3948,6 @@ lp_cpl_v, lp_upl_v = tk.BooleanVar(value=True), tk.BooleanVar(value=True)       
 ttk.Checkbutton(lp_bar, text='CPL Balance', variable=lp_cpl_v, style='Card.TCheckbutton').pack(side='left', padx=(18, 0))
 ttk.Checkbutton(lp_bar, text='Leave Posting', variable=lp_upl_v, style='Card.TCheckbutton').pack(side='left', padx=(10, 0))
 lp_choose_btn = ttk.Button(lp_bar, text='Choose File', style='Primary.TButton', command=lambda: lp_choose()); lp_choose_btn.pack(side='right'); lp_file.pack(side='right', padx=(0, 10))
-lp_gate_lbl = tk.Label(lp_bar, text='', font=('Segoe UI', 9, 'bold'), fg=ERROR_RED, bg=BG); lp_gate_lbl.pack(side='left', padx=(18, 0))
 lp_gate = {'ok': None}
 lp_out = tk.Label(lp_in, text='', font=('Segoe UI', 9), fg=MUTED, bg=BG, anchor='w', justify='left', wraplength=1000); lp_out.bind('<Button-1>', lp_open_out)
 tk.Frame(lp_in, bg=LINE, height=1).pack(fill='x', padx=14, pady=(2, 6))
@@ -4141,7 +4163,6 @@ def lp_gate_refresh():
     if ok == lp_gate['ok']: return
     lp_gate['ok'] = ok
     for b in (lp_tpl_btn, lp_choose_btn): b.state(['!disabled'] if ok else ['disabled'])
-    lp_gate_lbl.config(text='' if ok else 'Waiting for the reports to be Updated: ' + ', '.join(bad))
     if ok:
         def pre():
             for f in (lp_load_wh, lp_load_lb):
