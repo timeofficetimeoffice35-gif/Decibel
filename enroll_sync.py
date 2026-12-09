@@ -1357,7 +1357,7 @@ if logo: tk.Label(hd, image=logo, bg='white').pack(side='left', padx=(18, 14), p
 tb = tk.Frame(hd, bg='white'); tb.pack(side='left')
 tk.Label(tb, text='Leave Uploader', font=('Segoe UI', 21, 'bold'), fg=INK, bg='white').pack(anchor='w')
 tk.Label(tb, text='Servis Tyres  |  Leave posting and Decibel verification', font=('Segoe UI', 9), fg=MUTED, bg='white').pack(anchor='w')
-pill = tk.Label(hd, text='\u25cf  STOPPED', font=('Segoe UI', 10, 'bold'), fg=INK, bg='#eeeeee', padx=16, pady=6); pill.pack(side='right', padx=18)
+pill = tk.Label(hd, text='\u25cf  STOPPED', font=('Segoe UI', 10, 'bold'), fg=INK, bg='#eeeeee', padx=16, pady=6)                       # status pill is no longer shown
 ttk.Button(hd, text='Exit', style='Primary.TButton', command=lambda: exit_app()).pack(side='right', padx=(0, 4))
 edit_btn = ttk.Button(hd, text='Unlock to edit', command=lambda: toggle_edit()); edit_btn.pack(side='right', padx=(0, 4))
 tk.Frame(root, bg=PRIMARY, height=4).pack(fill='x')
@@ -3452,6 +3452,17 @@ def lp_stage2(ctx):
     LP_Q.put(('saved', ok, msg))
 
 
+LP_REM = {}                                                                                      # (emp, date) -> the Remarks text that goes to LeaveUplift (for the progress report)
+
+
+def lp_remark(avc):
+    rem = str(avc[3] or '').strip() or 'Leave'
+    if lp_is_cp(avc[2]):                                                                         # CPL: the OT date goes into the remarks as plain TEXT
+        od = lp_date(avc[3])
+        rem = f'CPL against OT {od.strftime("%d-%b-%Y")}' if od else rem
+    return rem
+
+
 def lp_lu_row(avc):
     """AVC_Upload row (Emp ID, Attendance Date, Leave Type, Remarks) -> the 11 LeaveUplift columns.
     The 7 required ones are always filled: EmpIndex (LB report), EmpID, LeaveType (code), FromDate, ToDate, TotalDays, Remarks."""
@@ -3460,7 +3471,7 @@ def lp_lu_row(avc):
     if lp_is_cp(avc[2]): c_ = str(cfg.get('lu_cpl_type') or '').strip(); lt = '9' if c_.upper() in ('', 'CPL') else c_          # Decibel wants the leave-type CODE (9 = Compensatory Leave), not the word CPL
     else: code = lp_ltype(avc[2])[0]; lt = code or avc[2]                                      # 1 / 2 / 3 / 5 ... as in the template
     lt = (cfg.get('lu_type_map') or {}).get(str(lt).lower(), lt)
-    idx = LP_IDX.get(norm(avc[0]), ''); rem = str(avc[3] or '').strip() or 'Leave'
+    idx = LP_IDX.get(norm(avc[0]), ''); rem = lp_remark(avc)
     if not idx: return None
     ds = d.strftime('%m/%d/%Y')                                                                 # the Leave Uplifter box takes exactly 7 columns, dates month-first: EmpIndex, EmpID, LeaveType, FromDate, ToDate, TotalDays, Remarks
     return [idx, avc[0], lt, ds, ds, '1', rem]
@@ -3471,6 +3482,7 @@ def lp_stage3(rows):
     with LU_LOCK:
         try: ok, msg = lu_post(rows, manual=True)
         except Exception as e: ok, msg = False, str(e)
+    log('Leave Posting [LeaveUplift] rows sent: ' + ' || '.join(' | '.join(map(str, r)) for r in rows)[:1500])
     lu_log('leave', LP_STATE['file'], len(rows), ok, msg); log(f'Leave Posting [LeaveUplift] {len(rows)} row(s) from "{LP_STATE["file"]}": ' + {True: 'POSTED', False: 'FAILED', None: 'NOT CONFIRMED'}[ok] + f' - {msg}')
     LP_Q.put(('posted', ok, msg))
     if ok is False: return
@@ -3729,7 +3741,7 @@ class LPCard(tk.Frame):
         tk.Frame(inner, bg=color, width=5).pack(side='left', fill='y')
         body = tk.Frame(inner, bg='white'); body.pack(side='left', fill='both', expand=True, padx=16, pady=14)
         tk.Label(body, text=title, font=('Segoe UI', 13, 'bold'), fg=INK, bg='white', anchor='w').pack(fill='x')
-        tk.Label(body, text=desc, font=('Segoe UI', 9), fg=MUTED, bg='white', justify='left', anchor='w', wraplength=440).pack(fill='x', pady=(4, 10))
+        tk.Frame(body, bg='white', height=10).pack(fill='x')                                    # card description is no longer shown
         tiles = tk.Frame(body, bg='white'); tiles.pack(fill='x'); self.vals = []
         for i, (txt, fg) in enumerate(labels):
             tl = tk.Frame(tiles, bg='#f7f9fc', highlightbackground=LINE, highlightthickness=1); tl.grid(row=0, column=i, sticky='nsew', padx=(0 if i == 0 else 8, 0)); tiles.columnconfigure(i, weight=1, uniform='lpt')
@@ -3751,7 +3763,7 @@ lp_status = tk.Label(lp_in, text='Step 1: Download Template, fill it, then Choos
 lp_file = tk.Label(lp_bar, text='No file chosen', font=('Segoe UI', 9), fg=MUTED, bg=BG)
 
 
-def lp_say(text, fg=MUTED): lp_status.config(text=text, fg=fg)
+def lp_say(text, fg=MUTED): log(f'Leave Posting: {text}')                                      # progress / result messages go to the log only, not on the dashboard
 
 
 def lp_template():
@@ -3800,11 +3812,9 @@ lp_xl_btn = ttk.Button(lp_bar, text='Export to Excel', command=lp_export_grid); 
 ttk.Button(lp_bar, text='\u21bb Refresh', command=lambda: lp_refresh()).pack(side='left', padx=(10, 0))
 lp_cpl_v, lp_upl_v = tk.BooleanVar(value=True), tk.BooleanVar(value=True)                              # which parts of the process run for the next template
 ttk.Checkbutton(lp_bar, text='CPL Balance', variable=lp_cpl_v, style='Card.TCheckbutton').pack(side='left', padx=(18, 0))
-ttk.Checkbutton(lp_bar, text='Leave Uplift', variable=lp_upl_v, style='Card.TCheckbutton').pack(side='left', padx=(10, 0))
-ttk.Checkbutton(lp_bar, text='Auto-post', variable=lu_auto_v, style='Card.TCheckbutton', command=lu_auto_changed).pack(side='left', padx=(18, 0))
+ttk.Checkbutton(lp_bar, text='Leave Posting', variable=lp_upl_v, style='Card.TCheckbutton').pack(side='left', padx=(10, 0))
 lp_choose_btn = ttk.Button(lp_bar, text='Choose File', style='Primary.TButton', command=lambda: lp_choose()); lp_choose_btn.pack(side='right'); lp_file.pack(side='right', padx=(0, 10))
-lp_status.pack(fill='x', padx=14, pady=(0, 2))
-lp_out = tk.Label(lp_in, text='', font=('Segoe UI', 9), fg=MUTED, bg=BG, anchor='w', justify='left', wraplength=1000); lp_out.pack(fill='x', padx=14, pady=(0, 4)); lp_out.bind('<Button-1>', lp_open_out)
+lp_out = tk.Label(lp_in, text='', font=('Segoe UI', 9), fg=MUTED, bg=BG, anchor='w', justify='left', wraplength=1000); lp_out.bind('<Button-1>', lp_open_out)
 tk.Frame(lp_in, bg=LINE, height=1).pack(fill='x', padx=14, pady=(2, 6))
 lp_grid_f = tk.Frame(lp_in, bg=BG); lp_grid_f.pack(fill='both', expand=True, padx=8, pady=(0, 12))
 for _i in (0, 1): lp_grid_f.columnconfigure(_i, weight=1, uniform='lp')
@@ -3816,21 +3826,39 @@ LP_CPL_ST = {'Selected': 'Processing', 'Saved': 'CPL Balance Open', 'Not confirm
 LP_LV_ST = {'Uplifted': 'Leave Posted', 'Posting ...': 'Processing', 'Awaiting verification': 'Processing'}
 
 
+LP_SHORT = (('already entered', 'Already Entered'), ('posting failed', 'Posting Failed'), ('save failed', 'Save Failed'), ('already posted', 'Already Posted'),
+            ('no record in wh', 'No WH Record'), ('not applicable', 'Not Applicable'), ('duplicate', 'Duplicate'), ('ot date missing', 'OT Date Missing'),
+            ('overtime not found', 'Overtime Not Found'), ('cpl balance not opened', 'CPL Balance Not Opened'), ('not confirmed', 'CPL Balance Open'),
+            ('date is not readable', 'Invalid Date'), ('lb report:', 'LB Report Error'), ('not found in the lb report', 'Not in LB Report'),
+            ('empindex', 'EmpIndex Missing'), ('joining date', 'Joining Date Missing'), ('joining month', 'Joining Month'), ('first 30 days', 'First 30 Days'),
+            ('probation', 'Probation'), ('consecutive', '3 Consecutive CL'), ('zero balance', 'Zero Balance'), ('balance not found', 'Balance Not Found'),
+            ('not found in decibel', 'Not Found in Decibel'), ('check manually', 'Check Manually'))
+
+
+def lp_short(t):
+    """Progress report: the long reasons / messages become short statuses."""
+    low = str(t or '').lower()
+    for k, v in LP_SHORT:
+        if k in low: return v
+    return str(t or '')[:30]
+
+
 def lp_cpl_report():
-    """Progress report of CPL Balance: every CPL row of the template with its status (OK = CPL Balance Open, rejected = the reason, e.g. Overtime Not found)."""
-    out = [v[:4] + [LP_CPL_ST.get(v[-1], v[-1])] for v in LP1.rows() if v[-1] != 'Other leave']
-    return out + [v[:4] + [v[4]] for v in LP2.rows()]
+    """Progress report of CPL Balance: every CPL row of the template with a SHORT status."""
+    out = [v[:4] + [lp_short(LP_CPL_ST.get(v[-1], v[-1]))] for v in LP1.rows() if v[-1] != 'Other leave']
+    return out + [v[:4] + [lp_short(v[4])] for v in LP2.rows()]
 
 
 def lp_leave_report():
-    """Progress report of Leave Posting: posted leaves (status) + rejected leaves (reason, with the workhour remark and the leave balance)."""
-    out = [v[:4] + [LP_LV_ST.get(v[4], v[4]), '', ''] for v in LP3.rows()]
-    return out + [v[:4] + [v[6], v[4], v[5]] for v in LP4.rows()]
+    """Progress report of Leave Posting: posted + rejected leaves, SHORT status + the Remarks that were sent to LeaveUplift."""
+    rem = lambda v: LP_REM.get((norm(v[0]), lp_date(v[1])), '')
+    out = [v[:4] + [lp_short(LP_LV_ST.get(v[4], v[4])), rem(v), '', ''] for v in LP3.rows()]
+    return out + [v[:4] + [lp_short(v[6]), rem(v), v[4], v[5]] for v in LP4.rows()]
 
 
 def lp_download_report(kind):
     if kind == 'cpl': head, rows, stub = ['Employee ID', 'From Date', 'To Date', 'Days', 'Status'], lp_cpl_report(), 'CPL_Balance_Progress_Report'
-    else: head, rows, stub = ['Emp ID', 'From Date', 'To Date', 'Leave Type', 'Status', 'Workhour Remarks', 'Leave Balance'], lp_leave_report(), 'Leave_Posting_Progress_Report'
+    else: head, rows, stub = ['Emp ID', 'From Date', 'To Date', 'Leave Type', 'Status', 'Remarks', 'Workhour Remarks', 'Leave Balance'], lp_leave_report(), 'Leave_Posting_Progress_Report'
     if not rows: messagebox.showinfo('Progress Report', 'No data yet - choose the template file first.', parent=root); return
     path = filedialog.asksaveasfilename(parent=root, title='Save the progress report', defaultextension='.xlsx', initialfile=f'{stub}_{datetime.now():%Y%m%d_%H%M}.xlsx', filetypes=[('Excel', '*.xlsx')])
     if not path: return
@@ -3860,7 +3888,7 @@ def lp_update_cards():
     posted, manual = sum(1 for v in ok if v[-1] == 'Uplifted'), sum(1 for v in ok if v[-1] == 'Posted - check manually')
     n_all = max(LP_STATE.get('lv_total', 0), len(ok) + len(bad))
     if not has_file: txt, fg = 'Waiting for template', MUTED
-    elif mode == 'CPL Balance': txt, fg = 'Leave Uplift was not ticked for this file', MUTED
+    elif mode == 'CPL Balance': txt, fg = 'Leave Posting was not ticked for this file', MUTED
     elif busy: txt, fg = 'Processing ...', PRIMARY
     elif not n_all: txt, fg = 'No leaves to post', MUTED
     else: txt, fg = f'{posted} leave(s) posted, {len(bad)} rejected' + (f', {manual} to check manually in Decibel' if manual else ''), GREEN if not bad else INK
@@ -3871,6 +3899,7 @@ def lp_refresh():
     """Refresh the dashboard page: all four boxes, the file name, the status line and the saved-files line go back to the start (not while a file is being processed)."""
     if LP_STATE['busy']: messagebox.showinfo('Leave Posting', 'A file is still being processed - please wait until it is finished, then refresh.', parent=root); return
     for b in (LP1, LP2, LP3, LP4): b.clear()
+    LP_REM.clear()
     LP_STATE.update(file='', ctx=None, jobs=[], out='', mode='', lv_total=0); lp_xl_btn.state(['disabled']); lp_out.config(text='', cursor=''); lp_file.config(text='No file chosen', fg=MUTED)
     lp_update_cards(); lp_say('Page refreshed. Step 1: Download Template, fill it, then Choose File.')
 
@@ -3880,8 +3909,9 @@ def lp_choose():
     path = filedialog.askopenfilename(parent=root, title='Choose the filled template', filetypes=[('Excel', '*.xlsx *.xls *.xlsm'), ('Excel / CSV', '*.xlsx *.xls *.xlsm *.csv'), ('All files', '*.*')])
     if not path: return
     cpl_on, upl_on = lp_cpl_v.get(), lp_upl_v.get()
-    if not cpl_on and not upl_on: messagebox.showinfo('Leave Posting', 'Tick at least one of CPL Balance / Leave Uplift.', parent=root); return
+    if not cpl_on and not upl_on: messagebox.showinfo('Leave Posting', 'Tick at least one of CPL Balance / Leave Posting.', parent=root); return
     for b in (LP1, LP2, LP3, LP4): b.clear()
+    LP_REM.clear()
     LP_STATE.update(busy=True, file=os.path.basename(path), ctx=None, jobs=[], lv_total=0); lp_xl_btn.state(['disabled']); lp_out.config(text='', cursor=''); lp_file.config(text=LP_STATE['file'], fg=INK); LP_STATE['mode'] = ('CPL Balance + Leave Uplift' if cpl_on and upl_on else 'CPL Balance' if cpl_on else 'Leave Uplift')
     if cpl_on: lp_say('Logging in to Decibel and reading the CPL Entitlement list ...'); threading.Thread(target=lp_stage1, args=(path, upl_on), daemon=True).start()
     else: lp_say('Leave Uplift only: reading the file ...'); threading.Thread(target=lp_stage_uplift, args=(path,), daemon=True).start()
@@ -3890,6 +3920,9 @@ def lp_choose():
 def lp_start_uplift(avc_rows):
     """Main thread: every row that survived the CPL step is verified FIRST (WH report remarks + LB report balances / joining date). Only the OK rows are posted."""
     LP_STATE['jobs'] = []; LP_STATE['lv_total'] = len(avc_rows)
+    for a in avc_rows:
+        d_ = lp_date(a[1])
+        if d_: LP_REM[(norm(a[0]), d_)] = lp_remark(a)
     if not avc_rows: LP_STATE['busy'] = False; lp_say('Done - nothing to post to the Leave Uplifter.', INK); return
     lp_say(f'Verifying {len(avc_rows)} row(s) with the Work Hour and Leave Balance reports ...'); threading.Thread(target=lp_stage_verify, args=(list(avc_rows),), daemon=True).start()
 
