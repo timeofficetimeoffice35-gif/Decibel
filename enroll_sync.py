@@ -1477,7 +1477,9 @@ def save():
     new['machines'] = [{'name': r['name'].get().strip() or 'Machine', 'ip': r['ip'].get().strip(), 'on': r['on'].get(), 'logs': r['logs'].get()} for r in mrows]
     changed = any(cfg.get(k) != v for k, v in new.items())
     if changed and not EDIT['on'] and not ask_password('Save the changed settings'): return False
+    retime = cfg.get('rep_min') != new['rep_min'] or (new['rep_auto'] and not cfg.get('rep_auto'))             # new interval / timer switched on -> the next run is counted from now
     cfg.update(new); save_json(CFG_FILE, cfg)
+    if retime: REP_NEXT[0] = time.time() + new['rep_min'] * 60
     if changed: set_lock(True)
     return True
 
@@ -2232,15 +2234,19 @@ def run_report(kind, manual=False, ses=None):
 
 
 def run_all_reports(manual=False):
-    with REP_LOCK:
-        who = (cfg.get('dc_user', ''), cfg.get('dc_pass', ''))
-        ses = DcSession(*who)                                    # WH + LB share one login
-        for k in ('EMP', 'WH', 'LB'):                            # 1) Employee list  2) Work Hour  3) Leave Balance: one after another
-            RUN[k] = {'state': 'wait'}; vstat[k].set('Waiting for its turn ...')
-        for k in ('EMP', 'WH', 'LB'):
-            vstat[k].set('Downloading ...'); run_report(k, manual, ses if k != 'EMP' else None)
-            if LIST.get('refused') == who: manual = False        # a refused password is not sent again for the next report
-    REP_NEXT[0] = time.time() + max(1, int(cfg.get('rep_min') or 60)) * 60
+    who = (cfg.get('dc_user', ''), cfg.get('dc_pass', ''))
+    try:
+        with REP_LOCK:
+            ses = DcSession(*who)                                    # WH + LB share one login
+            for k in ('EMP', 'WH', 'LB'):                            # 1) Employee list  2) Work Hour  3) Leave Balance: one after another
+                RUN[k] = {'state': 'wait'}; vstat[k].set('Waiting for its turn ...')
+            for k in ('EMP', 'WH', 'LB'):
+                vstat[k].set('Downloading ...'); run_report(k, manual, ses if k != 'EMP' else None)
+                if LIST.get('refused') == who: manual = False        # a refused password is not sent again for the next report
+    finally:                                                         # the next automatic run is ALWAYS planned, even if this one crashed
+        gap = max(1, int(cfg.get('rep_min') or 60)) * 60
+        failed = any((RUN.get(k) or {}).get('state') == 'fail' for k in ('WH', 'LB')) and LIST.get('refused') != who
+        REP_NEXT[0] = time.time() + (min(gap, 300) if failed else gap)    # WH / LB failed (busy server ...) -> try again in 5 minutes, not after a full interval
 
 
 def download_vreport(kind):
