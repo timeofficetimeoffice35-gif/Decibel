@@ -3355,7 +3355,15 @@ def lp_stage1(path, upl=True):
     """Thread (read only): file -> login -> client -> dates -> GET -> match + tick in memory. Nothing is saved here."""
     try:
         rows = lp_parse_file(path); cp = [r for r in rows if lp_is_cp(r['type']) and r['od']]
-        if not cp: raise ValueError('No valid CP (9 / CP) row or OT Date found in the template')
+        if not cp:                                                                                  # no CPL data in the file = no balance to make: the other leaves go straight on (CPL Entitlement page is skipped)
+            if not upl: raise ValueError('The file has no valid CP (9 / CP) row with an OT Date, and Leave Uplift is not ticked - nothing to do')
+            fd0 = lambda d, raw='': d.strftime('%d-%b-%Y') if d else raw
+            items, rej = [], []
+            for r in rows:
+                d = lp_date(r['leave'])
+                if lp_is_cp(r['type']): rej.append({'show': [r['id'], fd0(d, r['leave']), fd0(d, r['leave']), '0', 'OT Date missing / invalid'], 'file': [r['id'], r['type'], r['leave'], r['ot'], 'OT Date missing / invalid']})
+                else: items.append({'avc': [r['id'], lp_us(r['leave']), r['type'], r['ot']], 'cp': False, 'status': 'Other leave', 'show': [r['id'], fd0(d, r['leave']), fd0(d, r['leave']), '1'], 'src': r})
+            LP_Q.put(('a1', {'upl': True, 'ses': None, 'form': None, 'over': {}, 'btn': None, 'items': items, 'rej': rej, 'fixed': 0, 'range': None, 'page': ''})); return
         who = (cfg.get('dc_user', ''), cfg.get('dc_pass', ''))
         if not all(who): raise ValueError('enter the Decibel User ID and Password in the Login section (Sourcing tab)')
         ses = DcSession(*who); ses.timeout = 180; dc_enter(ses, LP_URL); form = lp_form(ses)
@@ -3854,7 +3862,7 @@ def lp_handle(m):
         n_cp = sum(1 for i in ctx['items'] if i['cp']); n_ot = len(ctx['items']) - n_cp
         lp_say(f'{n_cp} CP row(s) selected, {len(ctx["rej"])} rejected, {n_ot} other leave row(s).' + (f'  CPL balance set to 1 for {ctx["fixed"]} row(s).' if ctx['fixed'] else ''), INK)
         if not ctx['items']: LP_STATE['busy'] = False; lp_autosave(); return
-        t = f'File: {LP_STATE["file"]}\nCPL Entitlement list: {ctx["range"][0]:%d-%b-%Y} to {ctx["range"][1]:%d-%b-%Y}\n\n'
+        t = f'File: {LP_STATE["file"]}\n' + (f'CPL Entitlement list: {ctx["range"][0]:%d-%b-%Y} to {ctx["range"][1]:%d-%b-%Y}\n\n' if ctx['range'] else 'No CPL data in the file - the CPL Entitlement page is skipped, the other leaves go straight to the verification.\n\n')
         t += (f'Step 1 - {n_cp} CP row(s) will be ticked and SAVED on the CPL Entitlement page (button: {ctx["btn"].get("v") or ctx["btn"].get("x") or ctx["btn"]["n"]}).\n' if n_cp else '')
         t += (f'Step 2 - {len(ctx["items"])} row(s) (AVC_Upload) will be posted to LeaveUplift and verified in Decibel.\n' if ctx['upl'] else 'Leave Uplift is not ticked - nothing will be posted to LeaveUplift.\n')
         t += f'{len(ctx["rej"])} row(s) are rejected and will not be posted.\n\nContinue?'
