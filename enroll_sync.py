@@ -111,6 +111,157 @@ def norm(s):
     return s.lstrip('0') or ('0' if s else '')
 
 
+# ---------------------------------------------------------------- shared users + activity (ONE folder that every PC uses)
+# Users (sign-up, approval, Active, passwords as hashes) and the activity records live in the "shared data folder". When the exe runs on more than one PC, all of them point
+# to the same folder (a network share), so a user signs up ONCE and can sign in on every PC. Set SHARED_DEFAULT before building the exe and no PC needs any setup.
+SHARED_DEFAULT = ''                    # e.g. r'\\SERVER\Share\LeaveUploader'   (empty = the folder chosen on the sign-in page, else a folder on this PC only)
+
+
+def shared_dir():
+    d = (cfg.get('shared_dir') or SHARED_DEFAULT or '').strip() or os.path.join(APP, 'Shared')
+    try: os.makedirs(d, exist_ok=True)
+    except OSError: pass
+    return d
+
+
+def set_shared_dir(d):
+    cfg['shared_dir'] = str(d).strip(); save_json(CFG_FILE, cfg)
+
+
+class _FLock:
+    """Tiny lock file so two PCs never write the same shared file at the same moment."""
+    def __init__(self, path): self.p = path + '.lock'
+
+    def __enter__(self):
+        t0 = time.time()
+        while True:
+            try: os.close(os.open(self.p, os.O_CREAT | os.O_EXCL | os.O_WRONLY)); return self
+            except FileExistsError:
+                try:
+                    if time.time() - os.path.getmtime(self.p) > 20: os.remove(self.p); continue          # left behind by a PC that closed in the middle
+                except OSError: pass
+                if time.time() - t0 > 12: raise TimeoutError('the shared data file is busy - try again')
+                time.sleep(0.1)
+
+    def __exit__(self, *a):
+        try: os.remove(self.p)
+        except OSError: pass
+
+
+def nz(t):
+    """Invisible characters / non-breaking spaces / full-width letters copied with an ID or password do not matter."""
+    import unicodedata
+    t = unicodedata.normalize('NFKC', str(t or '')).replace('\u00a0', ' ')
+    return ''.join(c for c in t if c not in '\u200b\u200c\u200d\u200e\u200f\ufeff').strip()
+
+
+def uid_norm(s):
+    t = nz(s).upper().replace(' ', '')
+    return 'ST.' + t[2:] if re.fullmatch(r'ST[0-9]+', t) else t                                  # ST404473 -> ST.404473
+
+
+def uid_ok(t): return bool(re.fullmatch(r'ST\.[0-9A-Z]{3,12}', t))
+
+
+def ukey(uid): return uid_norm(uid).lower()
+
+
+def _now(): return datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+
+
+def _new_user(uid, name, pw, role, status, active):
+    salt = os.urandom(16)
+    return {'id': uid, 'name': name, 'salt': salt.hex(), 'hash': _hash(nz(pw), salt), 'role': role, 'status': status, 'active': bool(active), 'requested': _now(), 'decided_by': '', 'decided_on': ''}
+
+
+def _users_file(): return os.path.join(shared_dir(), 'users.json')
+
+
+def _migrate():
+    """First start on a new data folder: the Admin + users of the older version (Sourcing > Login) are carried over, so nobody has to sign up again."""
+    users, a = {}, cfg.get('dc_admin_user') or {}
+    if a.get('id') and a.get('pw'): users[ukey(a['id'])] = _new_user(uid_norm(a['id']), uid_norm(a['id']), a['pw'], 'admin', 'approved', True)
+    for u in cfg.get('dc_users') or []:
+        if u.get('id') and u.get('pw') and ukey(u['id']) not in users: users[ukey(u['id'])] = _new_user(uid_norm(u['id']), uid_norm(u['id']), u['pw'], 'user', 'approved', u.get('active', True))
+    return {'users': users}
+
+
+def _read_file(p):
+    d = load_json(p, None)
+    if d is None and os.path.exists(p + '.bak'): d = load_json(p + '.bak', None)
+    if not isinstance(d, dict): raise ValueError(f'the user file is damaged: {p}')
+    d.setdefault('users', {}); return d
+
+
+def _write_file(p, d):
+    tmp = p + '.tmp'
+    with open(tmp, 'w', encoding='utf-8') as f: json.dump(d, f, indent=1)
+    if os.path.exists(p):
+        try: shutil.copyfile(p, p + '.bak')
+        except OSError: pass
+    os.replace(tmp, p)
+
+
+def users_read():
+    p = _users_file()
+    if not os.path.exists(p):
+        with _FLock(p):
+            if not os.path.exists(p): _write_file(p, _migrate())
+    return _read_file(p)
+
+
+def users_update(fn):
+    """Locked read - change - write of the shared user file. fn(d) changes d and returns the result."""
+    users_read(); p = _users_file()
+    with _FLock(p):
+        d = _read_file(p); res = fn(d); _write_file(p, d)
+    return res
+
+
+def _pw_ok(rec, pw): return hmac.compare_digest(_hash(nz(pw), bytes.fromhex(rec['salt'])), rec['hash'])
+
+
+def users_signup(uid, name, pw):
+    def fn(d):
+        u = d['users'].get(ukey(uid))
+        if u and u.get('status') == 'approved': return False, 'This User ID is already registered. Use Sign In (or Change password).'
+        if u and u.get('status') == 'pending': return False, 'A request for this User ID is already waiting for the Admin.'
+        first = not any(x.get('role') == 'admin' and x.get('status') == 'approved' for x in d['users'].values())          # nobody is Admin yet: the first account becomes the Admin
+        d['users'][ukey(uid)] = _new_user(uid, name, pw, 'admin' if first else 'user', 'approved' if first else 'pending', True)
+        return True, ('You are the first user, so this account is the Admin account. You can sign in now.' if first else 'Your request was sent to the Admin. You can sign in after the Admin approves it.')
+    return users_update(fn)
+
+
+def users_decide(uid, approve, by):
+    def fn(d):
+        u = d['users'].get(ukey(uid))
+        if u: u.update(status='approved' if approve else 'rejected', active=bool(approve) or u.get('active', True), decided_by=by, decided_on=_now())
+    users_update(fn)
+
+
+def users_set_active(uid, on):
+    def fn(d):
+        u = d['users'].get(ukey(uid))
+        if u and u.get('role') != 'admin': u['active'] = bool(on)
+    users_update(fn)
+
+
+def users_set_pw(uid, new):
+    def fn(d):
+        u = d['users'].get(ukey(uid))
+        if u: salt = os.urandom(16); u['salt'], u['hash'] = salt.hex(), _hash(nz(new), salt)
+    users_update(fn)
+
+
+def users_change_pw(uid, old, new):
+    def fn(d):
+        u = d['users'].get(ukey(uid))
+        if not u or u.get('status') != 'approved': return False, 'This User ID is not registered (or not approved yet).'
+        if not _pw_ok(u, old): return False, 'The old password is wrong.'
+        salt = os.urandom(16); u['salt'], u['hash'] = salt.hex(), _hash(nz(new), salt); return True, 'Your password was changed.'
+    return users_update(fn)
+
+
 # ---------------------------------------------------------------- punch log database (SQLite, one file)
 def db_path():
     d = cfg.get('backup_dir') or os.path.join(APP, 'Backup')
@@ -1170,21 +1321,92 @@ except Exception:
 LP_ICO = None
 
 
+def _png_rgba(b):
+    """Reads an 8-bit RGBA PNG with the standard library only -> (width, height, rows of bytearray RGBA)."""
+    import struct, zlib
+    pos, idat, w, h = 8, b'', 0, 0
+    while pos < len(b):
+        ln, typ = struct.unpack('>I4s', b[pos:pos + 8]); data = b[pos + 8:pos + 8 + ln]; pos += 12 + ln
+        if typ == b'IHDR': w, h, bd, ct, _c, _f, il = struct.unpack('>IIBBBBB', data)
+        elif typ == b'IDAT': idat += data
+        elif typ == b'IEND': break
+    if bd != 8 or ct != 6 or il != 0: raise ValueError('icon PNG must be 8-bit RGBA')
+    raw, stride, rows, prev, p = zlib.decompress(idat), w * 4, [], bytearray(w * 4), 0
+    for _y in range(h):
+        f, line = raw[p], bytearray(raw[p + 1:p + 1 + stride]); p += 1 + stride
+        for i in range(stride):
+            a = line[i - 4] if i >= 4 else 0; u = prev[i]; c = prev[i - 4] if i >= 4 else 0
+            if f == 1: line[i] = (line[i] + a) & 255
+            elif f == 2: line[i] = (line[i] + u) & 255
+            elif f == 3: line[i] = (line[i] + ((a + u) >> 1)) & 255
+            elif f == 4:
+                pa, pb, pc = abs(u - c), abs(a - c), abs(a + u - 2 * c)
+                line[i] = (line[i] + (a if pa <= pb and pa <= pc else (u if pb <= pc else c))) & 255
+        rows.append(line); prev = line
+    return w, h, rows
+
+
+def _png_resize(img, t):
+    """Area-average resize (alpha weighted) to t x t -> rows of bytearray RGBA."""
+    w, h, rows = img
+    if w == t and h == t: return rows
+    out = []
+    for y in range(t):
+        y0, y1 = y * h / t, (y + 1) * h / t; line = bytearray()
+        for x in range(t):
+            x0, x1 = x * w / t, (x + 1) * w / t; r = g = b = a = wt = 0.0
+            for sy in range(int(y0), min(h, int(y1 + 0.999))):
+                wy = min(sy + 1, y1) - max(sy, y0)
+                for sx in range(int(x0), min(w, int(x1 + 0.999))):
+                    k = wy * (min(sx + 1, x1) - max(sx, x0)); px = rows[sy]; o = sx * 4; al = px[o + 3] * k
+                    r += px[o] * al; g += px[o + 1] * al; b += px[o + 2] * al; a += al; wt += k
+            if a > 0: line += bytes((int(r / a + .5), int(g / a + .5), int(b / a + .5), int(a / wt + .5)))
+            else: line += b'\x00\x00\x00\x00'
+        out.append(line)
+    return out
+
+
 def _make_lp_ico():
-    """Builds a real Windows .ico (48 + 128 px, PNG inside) from the two LP icons -> the taskbar / title bar of EVERY window shows LP."""
+    """Builds a real Windows .ico (16/24/32/48/64/128 px, classic BMP entries with alpha). Tk and the Windows taskbar do NOT read PNG-inside-ICO, which is why the LP icon did not show before."""
     import base64, struct
-    pngs = sorted((base64.b64decode(b) for b in (ICON_LP_SM_B64, ICON_LP_B64)), key=lambda b: struct.unpack('>I', b[16:20])[0])
-    head, body, off = struct.pack('<HHH', 0, 1, len(pngs)), b'', 6 + 16 * len(pngs)
-    for b in pngs:
-        w, h = struct.unpack('>II', b[16:24])
-        head += struct.pack('<BBBBHHII', w if w < 256 else 0, h if h < 256 else 0, 0, 0, 1, 32, len(b), off); body += b; off += len(b)
+    big, small = _png_rgba(base64.b64decode(ICON_LP_B64)), _png_rgba(base64.b64decode(ICON_LP_SM_B64))
+    entries = []
+    for t in (16, 24, 32, 48, 64, 128):
+        rows = _png_resize(small if t == 48 else big, t); pix = bytearray()
+        for line in reversed(rows):                                                  # BMP rows run bottom-up, pixels are B G R A
+            for x in range(t): o = x * 4; pix += bytes((line[o + 2], line[o + 1], line[o], line[o + 3]))
+        mask = bytes(((t + 31) // 32) * 4 * t)
+        entries.append((t, struct.pack('<IiiHHIIiiII', 40, t, t * 2, 1, 32, 0, len(pix) + len(mask), 0, 0, 0, 0) + bytes(pix) + mask))
+    head, body, off = struct.pack('<HHH', 0, 1, len(entries)), b'', 6 + 16 * len(entries)
+    for t, data in entries:
+        head += struct.pack('<BBBBHHII', t if t < 256 else 0, t if t < 256 else 0, 0, 0, 1, 32, len(data), off); body += data; off += len(data)
     path = os.path.join(APP, 'lp.ico')
     with open(path, 'wb') as f: f.write(head + body)
     return path
 
 
-try: LP_ICO = _make_lp_ico(); root.iconbitmap(default=LP_ICO)                          # default = also the sign-in window and every dialog
+try: LP_ICO = _make_lp_ico()
 except Exception: LP_ICO = None
+try:
+    if LP_ICO: root.iconbitmap(default=LP_ICO)                                       # default = also the sign-in window and every dialog
+except Exception: pass                                                               # (the WM_SETICON helper below still gives the icon to every window)
+
+
+def set_win_icon(win):
+    """Windows: hands the LP icon straight to the window (title bar + taskbar button) with WM_SETICON, so it shows even when Tk's own icon handling is skipped."""
+    try:
+        import ctypes
+        if not LP_ICO or not hasattr(ctypes, 'windll'): return
+        win.update_idletasks(); u = ctypes.windll.user32
+        u.LoadImageW.restype = ctypes.c_void_p; u.LoadImageW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_uint, ctypes.c_int, ctypes.c_int, ctypes.c_uint]
+        u.SendMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p, ctypes.c_void_p]
+        u.GetParent.restype = ctypes.c_void_p; u.GetParent.argtypes = [ctypes.c_void_p]
+        hwnd = u.GetParent(win.winfo_id()) or win.winfo_id()
+        for kind, metric in ((1, 11), (0, 49)):                                      # ICON_BIG / ICON_SMALL
+            sz = u.GetSystemMetrics(metric); h = u.LoadImageW(None, LP_ICO, 1, sz, sz, 0x10)
+            if h: u.SendMessageW(hwnd, 0x80, kind, h)
+    except Exception: pass
+
 _w, _h = min(1120, root.winfo_screenwidth() - 40), min(930, root.winfo_screenheight() - 90)
 root.geometry(f'{_w}x{_h}+{max(0, (root.winfo_screenwidth() - _w) // 2)}+10'); root.minsize(min(980, _w), min(640, _h))
 
@@ -1323,6 +1545,7 @@ def apply_lock():
     for _n in ('lp_cpl_v', 'lp_upl_v', 'adm_show'):
         _v = globals().get(_n)
         if _v is not None: free.add(str(_v))
+    free.update(globals().get('SR_FREE', ()))
     st = ['!disabled'] if EDIT['on'] else ['disabled']
     for w in _walk(root):
         if isinstance(w, ttk.Combobox): continue
@@ -1378,6 +1601,8 @@ tk.Label(tb, text='Servis Tyres  |  Leave posting and Decibel verification', fon
 pill = tk.Label(hd, text='\u25cf  STOPPED', font=('Segoe UI', 10, 'bold'), fg=INK, bg='#eeeeee', padx=16, pady=6)                       # status pill is no longer shown
 ttk.Button(hd, text='Exit', style='Primary.TButton', command=lambda: exit_app()).pack(side='right', padx=(0, 4))
 edit_btn = ttk.Button(hd, text='Unlock to edit', command=lambda: toggle_edit()); edit_btn.pack(side='right', padx=(0, 4))
+ttk.Button(hd, text='Change Password', command=lambda: change_pw_dialog(root, SESSION.get('id', ''))).pack(side='right', padx=(0, 4))
+pend_lbl = tk.Label(hd, text='', font=FB, fg='white', bg=ERROR_RED, padx=12, pady=5, cursor='hand2'); pend_lbl.bind('<Button-1>', lambda _e: open_users_panel())      # shown to the Admin while sign-up requests wait
 tk.Frame(root, bg=PRIMARY, height=4).pack(fill='x')
 
 nb = ttk.Notebook(root); nb.pack(fill='both', expand=True, padx=8, pady=(4, 4))
@@ -1747,7 +1972,7 @@ src_login, src_show, src_email = tk.BooleanVar(value=False), tk.BooleanVar(value
 ttk.Checkbutton(src_top, text='Login', variable=src_login, style='Card.TCheckbutton', command=lambda: src_layout()).pack(side='left', padx=(0, 26))
 ttk.Checkbutton(src_top, text='Verification reports', variable=src_show, style='Card.TCheckbutton', command=lambda: src_layout()).pack(side='left', padx=(0, 26))
 ttk.Checkbutton(src_top, text='Email', variable=src_email, style='Card.TCheckbutton', command=lambda: src_layout()).pack(side='left')
-l1o, l1 = make_card(br, 'Decibel Login  (Admin + up to 5 users)')                # shown only while "Login" is ticked
+l1o, l1 = make_card(br, 'Users  (sign-up requests, approval, Active)')                # shown only while "Login" is ticked
 v1o, v1 = make_card(br, 'Verification reports  (Decibel links)')                   # shown only while "Verification reports" is ticked
 em_f = tk.Frame(br, bg=BG)                                                           # the Email settings (built further down) - shown only while "Email" is ticked
 
@@ -1763,104 +1988,121 @@ def src_layout():
     except NameError: pass
 
 
-# ================================================================ Login section: Decibel users (max 5). One is the Admin: only the Admin (after entering the Admin password) can change users and restrictions.
-login_v = tk.StringVar(value=cfg.get('login_url') or 'https://bpo.mydecibel.com/login.aspx')
-ADMIN_W, DCU, ADM_E = set(), [], []                                              # ADMIN_W = widgets the Admin lock controls; DCU = one dict of variables per user slot
-SESSION = {'id': '', 'admin': False}                                             # who signed in when the exe was opened
-adm_state = tk.StringVar(value='')
-adm_id, adm_pw = tk.StringVar(value=cfg['dc_admin_user'].get('id', '')), tk.StringVar(value=cfg['dc_admin_user'].get('pw', ''))
-note(l1, 'The Admin (on top) and up to 5 users. When the program is opened, the Decibel sign-in page appears: ONLY the Admin and the users written here can sign in and work. '
-         'The Admin can add / change / remove users and switch a user off (Active). The reports are downloaded with the login of the person who signed in. '
-         'Press \"Admin unlock\" and type the Admin password to change anything.').pack(anchor='w', pady=(0, 8))
-_lr = tk.Frame(l1, bg='white'); _lr.pack(fill='x', pady=(0, 8))
-lbl(_lr, 'Login link', fg=INK, font=FB, width=10, anchor='w').pack(side='left'); _le = ttk.Entry(_lr, textvariable=login_v); _le.pack(side='left', fill='x', expand=True); ADMIN_W.add(str(_le))
-_ar = tk.Frame(l1, bg='white'); _ar.pack(fill='x', pady=(0, 10))
-lbl(_ar, 'Admin', fg=INK, font=FB, width=10, anchor='w').pack(side='left')
-lbl(_ar, 'User ID').pack(side='left'); _ae1 = ttk.Entry(_ar, textvariable=adm_id, width=22); _ae1.pack(side='left', padx=(6, 18))
-lbl(_ar, 'Password').pack(side='left'); _ae2 = ttk.Entry(_ar, textvariable=adm_pw, width=22, show='*'); _ae2.pack(side='left', padx=(6, 0))
-ADM_E.extend((_ae1, _ae2)); ADMIN_W.update((str(_ae1), str(_ae2)))
-tk.Frame(l1, bg=LINE, height=1).pack(fill='x', pady=(0, 8))
-_g = tk.Frame(l1, bg='white'); _g.pack(fill='x')
-for _c, _t in enumerate(('#', 'User ID', 'Password', 'Active')):
-    tk.Label(_g, text=_t, font=FB, fg=INK, bg='white').grid(row=0, column=_c, padx=6, pady=(0, 4), sticky='w')
-for _i in range(5):
-    _u = cfg['dc_users'][_i] if _i < len(cfg['dc_users']) else _blank_user()
-    d = {'id': tk.StringVar(value=_u.get('id', '')), 'pw': tk.StringVar(value=_u.get('pw', '')), 'active': tk.BooleanVar(value=bool(_u.get('active', True)))}
-    DCU.append(d)
-    tk.Label(_g, text=str(_i + 1), font=FN, fg=MUTED, bg='white').grid(row=_i + 1, column=0, padx=6, pady=3)
-    _w = [ttk.Entry(_g, textvariable=d['id'], width=22), ttk.Entry(_g, textvariable=d['pw'], width=22, show='*'),
-          ttk.Checkbutton(_g, variable=d['active'], style='Card.TCheckbutton')]
-    for _c, _x in enumerate(_w, 1): _x.grid(row=_i + 1, column=_c, padx=6, pady=3, sticky='w'); ADMIN_W.add(str(_x))
-    d['w'] = _w
-_ADM = {'open': False}
-adm_show = tk.BooleanVar(value=False)
+# ================================================================ Login section: users. Sign-up requests -> Admin approves / rejects -> approved users appear in the list with an Active tick.
+SESSION = {'id': '', 'name': '', 'admin': False}                                 # who signed in when the exe was opened
+ADMIN_W, _ADM, PEND = set(), {'open': False}, {'n': 0, 'popup': True}                           # ADMIN_W = widgets that the edit-lock leaves alone
+note(l1, 'New users sign up on the sign-in page with their User ID (ST.xxxxx), Name and Password. The request comes here and ONLY the Admin can Approve or Reject it. '
+         'An approved user is added to the list below; remove the Active tick to switch the user off (he is signed out on every PC within about 30 seconds). '
+         'The users are kept in the shared data folder, so the same sign-in works on every PC that uses that folder.').pack(anchor='w', pady=(0, 8))
+us_dir_v, us_msg = tk.StringVar(), tk.StringVar()
+_dr = tk.Frame(l1, bg='white'); _dr.pack(fill='x', pady=(0, 6))
+lbl(_dr, 'Shared data folder', fg=INK, font=FB, width=18, anchor='w').pack(side='left')
+tk.Label(_dr, textvariable=us_dir_v, bg='white', fg=MUTED, font=('Segoe UI', 9), anchor='w').pack(side='left')
+ttk.Button(_dr, text='Change folder', command=lambda: choose_shared_dir()).pack(side='right')
+tk.Label(l1, textvariable=us_msg, bg='white', fg=ERROR_RED, font=('Segoe UI', 9), anchor='w', justify='left', wraplength=900).pack(anchor='w')
+pend_box = tk.Frame(l1, bg='white'); pend_box.pack(fill='x')
+tk.Frame(l1, bg=LINE, height=1).pack(fill='x', pady=8)
+list_box = tk.Frame(l1, bg='white'); list_box.pack(fill='x')
 
 
-def adm_show_apply():
-    on = adm_show.get() and _ADM['open']
-    for x in [_ae2] + [d['w'][1] for d in DCU]: x.config(show='' if on else '*')
+def choose_shared_dir(parent=None):
+    d = filedialog.askdirectory(parent=parent or root, title='Shared data folder (the SAME folder on every PC)', initialdir=shared_dir())
+    if not d: return False
+    d = os.path.normpath(d)
+    try: set_shared_dir(d); users_read()
+    except Exception as e: messagebox.showerror('Shared data folder', f'This folder cannot be used:\n{e}', parent=parent or root); return False
+    log(f'Shared data folder: {d}'); users_refresh(); return True
 
 
-def adm_show_toggle():
-    if adm_show.get() and not _ADM['open']: adm_show.set(False); messagebox.showinfo('Login', 'Press \"Admin unlock\" first - only the Admin can see the passwords.')
-    adm_show_apply()
+def ui_decide(uid, ok):
+    try: users_decide(uid, ok, SESSION.get('id', '')); log(f'User {uid} {"approved" if ok else "rejected"} by {SESSION.get("id", "")}')
+    except Exception as e: us_msg.set(f'Could not save: {e}')
+    users_refresh()
 
 
-def admin_apply():
-    """Locked = nothing can be typed or ticked. Unlocked = the Admin can edit the Admin row and all user rows."""
-    on = _ADM['open']
-    for x in ADM_E: x.state(['!readonly'] if on else ['readonly'])
-    for d in DCU:
-        for j, x in enumerate(d['w']):
-            if j < 2: x.state(['!readonly'] if on else ['readonly'])
-            else: x.state(['!disabled'] if on else ['disabled'])
-    _le.state(['!readonly'] if on else ['readonly'])
-    adm_state.set('Unlocked by the Admin - change the users, then press Save' if on else 'Locked - press Admin unlock to change anything')
-    adm_btn.config(text='Lock' if on else 'Admin unlock')
-    if not on: adm_show.set(False)
-    adm_show_apply()
+def ui_active(uid, var):
+    try: users_set_active(uid, var.get()); log(f'User {uid} set {"Active" if var.get() else "NOT active"} by {SESSION.get("id", "")}')
+    except Exception as e: us_msg.set(f'Could not save: {e}'); var.set(not var.get())
 
 
-def admin_toggle():
-    if _ADM['open']: _ADM['open'] = False; admin_apply(); return
-    a = cfg.get('dc_admin_user') or {}
-    if a.get('pw'):                                                              # no Admin password yet = first set-up, nothing is asked
-        pw = simpledialog.askstring('Admin', 'Enter the Admin password', show='*', parent=root)
-        if pw is None: return
-        if pw != a['pw']: messagebox.showerror('Admin', 'Wrong Admin password'); return
-    _ADM['open'] = True; admin_apply()
+def ui_reset(uid):
+    pw = simpledialog.askstring('Reset password', f'New password for {uid}  (at least 4 characters)', show='*', parent=root)
+    if pw is None: return
+    if len(nz(pw)) < 4: messagebox.showwarning('Reset password', 'The password needs at least 4 characters.', parent=root); return
+    try: users_set_pw(uid, pw); log(f'Password of {uid} reset by {SESSION.get("id", "")}'); messagebox.showinfo('Reset password', f'The password of {uid} was changed. Tell him the new password.', parent=root)
+    except Exception as e: us_msg.set(f'Could not save: {e}')
 
 
-def users_save():
-    if not _ADM['open']: messagebox.showinfo('Login', 'Press \"Admin unlock\" first - only the Admin can change the users.'); return
-    admin = {'id': adm_id.get().strip(), 'pw': adm_pw.get()}
-    users = [{'id': d['id'].get().strip(), 'pw': d['pw'].get(), 'active': d['active'].get()} for d in DCU]
-    if not admin['id'] or not admin['pw']: messagebox.showerror('Login', 'The Admin needs a User ID and a Password.'); return
+def users_refresh():
+    for f in (pend_box, list_box):
+        for c in f.winfo_children(): c.destroy()
+    us_dir_v.set(shared_dir())
+    if not SESSION.get('admin'):
+        tk.Label(pend_box, text='Only the Admin can see and change the users.', font=FN, fg=MUTED, bg='white').pack(anchor='w'); return
+    try: d = users_read()
+    except Exception as e: us_msg.set(f'The user list could not be read: {e}'); return
+    us_msg.set('')
+    pend = sorted((u for u in d['users'].values() if u.get('status') == 'pending'), key=lambda u: u.get('requested', ''))
+    PEND['n'] = len(pend)
+    tk.Label(pend_box, text=f'Sign-up requests waiting for approval  ({len(pend)})', font=FB, fg=INK, bg='white').pack(anchor='w', pady=(0, 4))
+    if not pend: tk.Label(pend_box, text='No request is waiting.', font=FN, fg=MUTED, bg='white').pack(anchor='w')
+    for u in pend:
+        r = tk.Frame(pend_box, bg='white'); r.pack(fill='x', pady=2)
+        tk.Label(r, text=u['id'], font=FB, fg=INK, bg='white', width=14, anchor='w').pack(side='left')
+        tk.Label(r, text=u.get('name', ''), font=FN, fg=INK, bg='white', width=28, anchor='w').pack(side='left')
+        tk.Label(r, text='requested ' + u.get('requested', ''), font=('Segoe UI', 9), fg=MUTED, bg='white').pack(side='left', padx=8)
+        b2 = ttk.Button(r, text='Reject', command=lambda i=u['id']: ui_decide(i, False)); b2.pack(side='right', padx=(6, 0))
+        b1 = ttk.Button(r, text='Approve', style='Primary.TButton', command=lambda i=u['id']: ui_decide(i, True)); b1.pack(side='right')
+    users = sorted((u for u in d['users'].values() if u.get('status') == 'approved'), key=lambda u: (u.get('role') != 'admin', u['id']))
+    tk.Label(list_box, text=f'User list  ({len(users)})', font=FB, fg=INK, bg='white').grid(row=0, column=0, columnspan=6, sticky='w', pady=(0, 4))
+    for c, t in enumerate(('#', 'User ID', 'Name', 'Role', 'Active', '')): tk.Label(list_box, text=t, font=FB, fg=INK, bg='white').grid(row=1, column=c, padx=6, pady=(0, 4), sticky='w')
     for n, u in enumerate(users, 1):
-        if bool(u['id']) != bool(u['pw']): messagebox.showerror('Login', f'User {n}: both the User ID and the Password are needed (or leave both empty).'); return
-    ids = [admin['id'].lower()] + [u['id'].lower() for u in users if u['id']]
-    if len(ids) != len(set(ids)): messagebox.showerror('Login', 'Two users have the same User ID.'); return
-    cfg['dc_admin_user'], cfg['dc_users'], cfg['login_url'] = admin, users, login_v.get().strip() or 'https://bpo.mydecibel.com/login.aspx'
-    if SESSION.get('admin'): dc_user.set(admin['id']); dc_pass.set(admin['pw'])            # the Admin signed in: the working login follows the Admin row
-    if save(): log(f'Login users saved: Admin = {admin["id"]} + {sum(1 for u in users if u["id"])} user(s)')
-    LIST['refused'] = None; _ADM['open'] = False; admin_apply()
+        tk.Label(list_box, text=str(n), font=FN, fg=MUTED, bg='white').grid(row=n + 1, column=0, padx=6, pady=2, sticky='w')
+        tk.Label(list_box, text=u['id'], font=FN, fg=INK, bg='white').grid(row=n + 1, column=1, padx=6, sticky='w')
+        tk.Label(list_box, text=u.get('name', ''), font=FN, fg=INK, bg='white').grid(row=n + 1, column=2, padx=6, sticky='w')
+        tk.Label(list_box, text='Admin' if u.get('role') == 'admin' else 'User', font=FN, fg=MUTED, bg='white').grid(row=n + 1, column=3, padx=6, sticky='w')
+        v = tk.BooleanVar(value=bool(u.get('active', True)))
+        cb = ttk.Checkbutton(list_box, variable=v, style='Card.TCheckbutton', command=lambda i=u['id'], vv=v: ui_active(i, vv)); cb.grid(row=n + 1, column=4, padx=6)
+        if u.get('role') == 'admin': cb.state(['disabled'])
+        rb = ttk.Button(list_box, text='Reset password', command=lambda i=u['id']: ui_reset(i)); rb.grid(row=n + 1, column=5, padx=6)
+        ADMIN_W.update((str(cb), str(rb)))
+
+
+def open_users_panel(_e=None):
+    nb.select(tab_rep); TAB['cur'] = nb.select(); src_login.set(True); src_layout(); users_refresh()
 
 
 def dc_allowed(kind):
-    """'' when the person who signed in may download this report, otherwise the reason (restriction of the Admin)."""
-    if SESSION.get('admin') or not SESSION.get('id'): return ''                  # the Admin is never restricted
-    u = next((x for x in cfg.get('dc_users', []) if (x.get('id') or '').lower() == SESSION['id'].lower()), None)
-    if u is None: return f'the login {SESSION["id"]} was removed by the Admin'
-    if not u.get('active', True): return f'the login {u["id"]} is switched off by the Admin'
+    """'' when the person who signed in may download this report, otherwise the reason (switched off by the Admin)."""
+    if SESSION.get('admin') or not SESSION.get('id'): return ''
+    try: u = users_read()['users'].get(ukey(SESSION['id']))
+    except Exception: return ''                                                  # the shared folder is not reachable right now: do not stop the work
+    if u is None or u.get('status') != 'approved': return f'the login {SESSION["id"]} was removed by the Admin'
+    if not u.get('active', True): return f'the login {SESSION["id"]} is switched off by the Admin'
     return ''
 
 
-_ab = tk.Frame(l1, bg='white'); _ab.pack(fill='x', pady=(10, 0))
-adm_btn = ttk.Button(_ab, text='Admin unlock', command=admin_toggle); adm_btn.pack(side='left')
-ttk.Button(_ab, text='Save', style='Primary.TButton', command=users_save).pack(side='left', padx=8)
-ttk.Checkbutton(_ab, text='Show passwords', variable=adm_show, style='Card.TCheckbutton', command=adm_show_toggle).pack(side='left', padx=(8, 0))
-tk.Label(_ab, textvariable=adm_state, bg='white', fg=MUTED, font=('Segoe UI', 9)).pack(side='left', padx=8)
-admin_apply()
+def session_watch():
+    """Every 30 s: a user whom the Admin switched off is signed out on every PC; the Admin sees how many sign-up requests wait."""
+    try:
+        if SESSION.get('id'):
+            d = users_read(); u = d['users'].get(ukey(SESSION['id']))
+            if u is None or u.get('status') != 'approved' or not u.get('active', True):
+                messagebox.showwarning('Leave Uploader', 'The Admin switched your login off. The program closes now.', parent=root)
+                STOP.set(); flush_events(); root.destroy(); return
+            if SESSION.get('admin'):
+                n = sum(1 for x in d['users'].values() if x.get('status') == 'pending')
+                if n != PEND['n']:
+                    more = n > PEND['n']; PEND['n'] = n; users_refresh()
+                    if more: log(f'{n} sign-up request(s) waiting for the Admin')
+                if n: pend_lbl.config(text=f'\u25cf  {n} sign-up request(s)'); pend_lbl.pack(side='right', padx=(0, 10))
+                if n and PEND['popup']: PEND['popup'] = False; messagebox.showinfo('Leave Uploader', f'{n} sign-up request(s) are waiting for your approval.\nOpen the red "sign-up request" button on top (Sourcing > Login).', parent=root)
+                else: pend_lbl.pack_forget()
+    except Exception as e: log(f'User check: {e}')
+    root.after(30000, session_watch)
+
+
+users_refresh()
 
 
 note(v1, 'Two reports: Work Hour (WH) and Leave Balance (LB). The tool logs in to Decibel with the User ID / Password of the Login section of this tab, opens each link and updates the data. '
@@ -4218,12 +4460,212 @@ def lp_poll():
     except Exception as e: LP_STATE['busy'] = False; log(f'Leave Posting Dashboard: {e}')
     try: lp_update_cards()
     except Exception: pass
+    try: lp_activity_watch()
+    except Exception as e: log(f'Activity: {e}')
     try: lp_gate_refresh()
     except Exception: pass
     root.after(400, lp_poll)
 
 
 root.after(800, lp_poll)
+
+
+# ================================================================ Activity records (shared) + dashboard search + Leave Status Report e-mail
+# Every finished run of the dashboard writes its results (who did it, which employee, which dates, posted / rejected) into activity.jsonl of the shared data folder.
+ACT_CATS = ('Posted Leave', 'Rejected Leave', 'Overtime Balance Entitlement', 'Overtime Balance Rejection')
+ACT_HEAD = ['Date / Time', 'User ID', 'Category', 'Emp ID', 'From Date', 'To Date', 'Leave Type', 'Status', 'Reason']
+ACT_STATE = {'busy': False}
+
+
+def act_file(): return os.path.join(shared_dir(), 'activity.jsonl')
+
+
+def act_write(recs):
+    if not recs: return
+    p = act_file()
+    with _FLock(p):
+        with open(p, 'a', encoding='utf-8') as f: f.write(''.join(json.dumps(r, ensure_ascii=False) + '\n' for r in recs))
+
+
+def act_read():
+    out = []
+    try:
+        with open(act_file(), encoding='utf-8') as f:
+            for ln in f:
+                try: out.append(json.loads(ln))
+                except ValueError: pass
+    except OSError: pass
+    return out
+
+
+def act_snapshot():
+    """A dashboard run just finished: its final rows (CPL balance opened / rejected, leaves posted / rejected) are written with the User ID of the person who signed in."""
+    ts, uid, pc, recs = _now(), SESSION.get('id') or cfg.get('dc_user', ''), socket.gethostname(), []
+
+    def add(cat, emp, f, t, lt, status, reason=''):
+        d1, d2 = lp_date(f), lp_date(t)
+        recs.append({'ts': ts, 'uid': uid, 'pc': pc, 'cat': cat, 'emp': str(emp), 'from': d1.isoformat() if d1 else str(f), 'to': d2.isoformat() if d2 else str(t), 'type': str(lt), 'status': str(status), 'reason': str(reason)})
+    for v, x in zip(LP1.rows(), LP1.items.values()):
+        if v[-1] in ('Saved', 'Not confirmed'): add('Overtime Balance Entitlement', v[0], v[1], v[2], 'CPL', 'CPL Balance Open', f'OT date {x[2][3]}' if x[2] and len(x[2]) > 3 and x[2][3] else '')
+    for v in LP2.rows(): add('Overtime Balance Rejection', v[0], v[1], v[2], 'CPL', lp_short(v[4]), v[4])
+    for v in LP3.rows():
+        if v[-1] in ('Uplifted', 'Posted - check manually'): add('Posted Leave', v[0], v[1], v[2], v[3], 'Posted' if v[-1] == 'Uplifted' else 'Posted - check manually')
+    for v in LP4.rows(): add('Rejected Leave', v[0], v[1], v[2], v[3], lp_short(v[6]), v[6])
+    if recs:
+        try: act_write(recs); log(f'Activity saved: {len(recs)} record(s) for {uid}')
+        except Exception as e: log(f'Activity could not be saved: {e}')
+
+
+def lp_activity_watch():
+    b = bool(LP_STATE['busy'])
+    if ACT_STATE['busy'] and not b: act_snapshot()                              # a run just finished
+    ACT_STATE['busy'] = b
+
+
+def act_query(cats, d1, d2, by='Activity date', uid='', text=''):
+    uid, text, out = uid.strip().lower(), text.strip().lower(), []
+    for r in act_read():
+        if r.get('cat') not in cats: continue
+        if uid and uid not in str(r.get('uid', '')).lower(): continue
+        if text and text not in ' '.join(str(r.get(k, '')) for k in ('emp', 'type', 'status', 'reason')).lower(): continue
+        if by == 'Activity date':
+            day = lp_date(str(r.get('ts', ''))[:10])
+            if day is None or (d1 and day < d1) or (d2 and day > d2): continue
+        else:
+            a, b = lp_date(r.get('from')), lp_date(r.get('to')) or lp_date(r.get('from'))
+            if a is None or (d1 and b < d1) or (d2 and a > d2): continue
+        out.append(r)
+    out.sort(key=lambda r: r.get('ts', ''), reverse=True); return out
+
+
+def act_row(r):
+    f, t = lp_date(r.get('from')), lp_date(r.get('to'))
+    return [r.get('ts', ''), r.get('uid', ''), r.get('cat', ''), r.get('emp', ''), f.strftime('%d-%b-%Y') if f else r.get('from', ''), t.strftime('%d-%b-%Y') if t else r.get('to', ''), r.get('type', ''), r.get('status', ''), r.get('reason', '')]
+
+
+def lsr_period(today=None):
+    """From the 26th of last month to the last day of the current month."""
+    t = today or date.today(); first = t.replace(day=1)
+    return (first - timedelta(days=1)).replace(day=26), (first + timedelta(days=32)).replace(day=1) - timedelta(days=1)
+
+
+def sr_date(s):
+    s = s.strip()
+    if not s: return None
+    for f in ('%d-%b-%Y', '%d-%m-%Y', '%d/%m/%Y', '%Y-%m-%d', '%d %b %Y', '%d.%m.%Y'):
+        try: return datetime.strptime(s, f).date()
+        except ValueError: pass
+    raise ValueError(f'The date \"{s}\" is not readable. Use 26-Nov-2026 or 26-11-2026.')
+
+
+# ---- search bar on the Dashboard
+_p1, _p2 = lsr_period()
+sr_cat = {c: tk.BooleanVar(value=True) for c in ACT_CATS}
+sr_from, sr_to, sr_by, sr_uid, sr_txt, sr_cnt = tk.StringVar(value=_p1.strftime('%d-%b-%Y')), tk.StringVar(value=_p2.strftime('%d-%b-%Y')), tk.StringVar(value='Activity date'), tk.StringVar(), tk.StringVar(), tk.StringVar()
+SR_FREE = {str(v) for v in list(sr_cat.values()) + [sr_from, sr_to, sr_uid, sr_txt]}                    # these boxes work while the settings are locked (they only choose what to look at)
+SR_ROWS = []
+sr_f = tk.Frame(lp_in, bg=BG); sr_f.pack(fill='x', padx=14, pady=(0, 14))
+tk.Frame(sr_f, bg=LINE, height=1).pack(fill='x', pady=(0, 8))
+tk.Label(sr_f, text='Search Records', font=('Segoe UI', 13, 'bold'), fg=INK, bg=BG).pack(anchor='w')
+_r1 = tk.Frame(sr_f, bg=BG); _r1.pack(fill='x', pady=(6, 2))
+for _c in ACT_CATS: ttk.Checkbutton(_r1, text=_c, variable=sr_cat[_c], style='Card.TCheckbutton').pack(side='left', padx=(0, 18))
+_r2 = tk.Frame(sr_f, bg=BG); _r2.pack(fill='x', pady=(4, 4))
+_bl = lambda p, t: tk.Label(p, text=t, bg=BG, fg=MUTED, font=FN)
+_bl(_r2, 'From date').pack(side='left'); ttk.Entry(_r2, textvariable=sr_from, width=13).pack(side='left', padx=(6, 12))
+_bl(_r2, 'To date').pack(side='left'); ttk.Entry(_r2, textvariable=sr_to, width=13).pack(side='left', padx=(6, 12))
+_bl(_r2, 'Date of').pack(side='left'); ttk.Combobox(_r2, textvariable=sr_by, values=('Activity date', 'Leave date'), width=12, state='readonly').pack(side='left', padx=(6, 12))
+_bl(_r2, 'User ID').pack(side='left'); ttk.Entry(_r2, textvariable=sr_uid, width=13).pack(side='left', padx=(6, 12))
+_bl(_r2, 'Emp ID / text').pack(side='left'); ttk.Entry(_r2, textvariable=sr_txt, width=14).pack(side='left', padx=(6, 12))
+_r3 = tk.Frame(sr_f, bg=BG); _r3.pack(fill='x', pady=(2, 6))
+
+
+def sr_search(_e=None):
+    try:
+        d1, d2 = sr_date(sr_from.get()), sr_date(sr_to.get())
+        if d1 and d2 and d1 > d2: raise ValueError('From date is after To date.')
+        cats = {c for c, v in sr_cat.items() if v.get()}
+        if not cats: raise ValueError('Tick at least one of the four record types.')
+        rows = [act_row(r) for r in act_query(cats, d1, d2, sr_by.get(), sr_uid.get(), sr_txt.get())]
+    except Exception as e: messagebox.showwarning('Search', str(e), parent=root); return
+    SR_ROWS[:] = rows; sr_tree.delete(*sr_tree.get_children())
+    for r in rows[:3000]: sr_tree.insert('', 'end', values=r[:8] + [str(r[8])[:90]])
+    sr_cnt.set(f'{len(rows)} record(s)' + (' - the first 3000 are shown, Export to Excel has all of them' if len(rows) > 3000 else ''))
+
+
+def sr_export():
+    if not SR_ROWS: messagebox.showinfo('Export to Excel', 'Search first - there is nothing to export.', parent=root); return
+    path = filedialog.asksaveasfilename(parent=root, title='Save the search result', defaultextension='.xlsx', initialfile=f'Leave_Records_{datetime.now():%Y%m%d_%H%M}.xlsx', filetypes=[('Excel', '*.xlsx')])
+    if not path: return
+    try: lp_write_table(path, ACT_HEAD, SR_ROWS)
+    except Exception as e: messagebox.showerror('Export to Excel', f'The file could not be saved:\n{e}', parent=root); return
+    messagebox.showinfo('Export to Excel', f'{len(SR_ROWS)} row(s) saved:\n{path}', parent=root)
+
+
+def sr_reset():
+    a, b = lsr_period(); sr_from.set(a.strftime('%d-%b-%Y')); sr_to.set(b.strftime('%d-%b-%Y')); sr_uid.set(''); sr_txt.set(''); sr_by.set('Activity date')
+    for v in sr_cat.values(): v.set(True)
+
+
+ttk.Button(_r3, text='Search', style='Primary.TButton', command=sr_search).pack(side='left')
+ttk.Button(_r3, text='Export to Excel', command=sr_export).pack(side='left', padx=8)
+ttk.Button(_r3, text='Reset', command=sr_reset).pack(side='left')
+tk.Label(_r3, textvariable=sr_cnt, font=('Segoe UI', 9), fg=MUTED, bg=BG).pack(side='left', padx=12)
+_tf = tk.Frame(sr_f, bg=BG); _tf.pack(fill='x')
+sr_tree = ttk.Treeview(_tf, columns=ACT_HEAD[:8] + ['Reason'], show='headings', height=9)
+for _c, _w in zip(ACT_HEAD, (135, 85, 200, 75, 90, 90, 90, 130, 200)): sr_tree.heading(_c, text=_c); sr_tree.column(_c, width=_w, anchor='w', stretch=(_c == 'Reason'))
+_sb = ttk.Scrollbar(_tf, orient='vertical', command=sr_tree.yview); sr_tree.configure(yscrollcommand=_sb.set); sr_tree.pack(side='left', fill='x', expand=True); _sb.pack(side='right', fill='y')
+
+
+# ---- Leave Status Report: every day by e-mail, from the 26th of last month to the last day of this month
+LSR = {'tried': 0.0}
+
+
+def lsr_state_file(): return os.path.join(shared_dir(), 'mail_state.json')
+
+
+def lsr_claim():
+    """True for ONE PC per day: when several PCs run the exe only one of them sends the daily Leave Status Report."""
+    p, today = lsr_state_file(), date.today().isoformat()
+    with _FLock(p):
+        s = load_json(p, {})
+        if s.get('lsr_last') == today: return False
+        if s.get('lsr_claim_day') == today and time.time() - float(s.get('lsr_claim_ts', 0)) < 900: return False
+        s.update(lsr_claim_day=today, lsr_claim_ts=time.time(), lsr_claim_pc=socket.gethostname()); save_json(p, s)
+    return True
+
+
+def lsr_done(ok):
+    p = lsr_state_file()
+    with _FLock(p):
+        s = load_json(p, {})
+        if ok: s['lsr_last'] = date.today().isoformat()
+        s['lsr_claim_ts'] = 0; save_json(p, s)
+
+
+def lsr_send(auto=False):
+    """Builds the complete record file of the period and sends it. Subject: Leave Status Report (From Date ~ To Date)."""
+    d1, d2 = lsr_period(); tmp = tempfile.mkdtemp()
+    rows = [act_row(r) for r in sorted(act_query(set(ACT_CATS), d1, d2, 'Activity date'), key=lambda r: r.get('ts', ''))]
+    name = f'Leave_Status_Report_{d1:%d%b%Y}_to_{d2:%d%b%Y}.xlsx'; fp = os.path.join(tmp, name); lp_write_table(fp, ACT_HEAD, rows)
+    cnt = {c: sum(1 for r in rows if r[2] == c) for c in ACT_CATS}
+    body = f'Leave Status Report  {d1:%d-%b-%Y} ~ {d2:%d-%b-%Y}\n\nTotal records: {len(rows)}\n' + ''.join(f'  {c}: {n}\n' for c, n in cnt.items())
+    body += '\nThe complete record file is attached (every user, every record of the period).\n' + ('' if rows else 'There are no records in this period yet.\n')
+    send_mail(f'Leave Status Report ({d1:%d-%b-%Y} ~ {d2:%d-%b-%Y})', body, [(name, open(fp, 'rb').read())])
+    return len(rows)
+
+
+def lsr_send_thread(auto=False):
+    try:
+        if auto and not lsr_claim(): return
+    except Exception as e: log(f'Leave Status Report: shared folder not reachable: {e}'); return
+    try:
+        n = lsr_send(auto); MAIL['status'] = f'Leave Status Report sent {datetime.now():%d %b %H:%M} ({n} records)'; log(MAIL['status'])
+        if auto: lsr_done(True)
+    except Exception as e:
+        MAIL['status'] = f'Leave Status Report FAILED: {e}'; log(MAIL['status'])
+        if auto:
+            try: lsr_done(False)
+            except Exception: pass
 
 
 # ================================================================ Email tab
@@ -4305,6 +4747,8 @@ def mail_loop():
         try:
             if cfg.get('mail_on') and cfg.get('mail_user') and cfg.get('mail_pass') and mail_due() and cfg.get('mail_last') != date.today().isoformat() and time.time() - MAIL['tried'] > 600:
                 MAIL['tried'] = time.time(); send_daily(True)
+            if cfg.get('mail_on') and cfg.get('mail_user') and cfg.get('mail_pass') and mail_due() and time.time() - LSR['tried'] > 600:
+                LSR['tried'] = time.time(); lsr_send_thread(True)               # Leave Status Report: once a day, from one PC only
         except Exception as e: log(f'E-mail timer: {e}')
 
 
@@ -4313,6 +4757,7 @@ ttk.Button(eb, text='Save', style='Primary.TButton', command=save_mail).pack(sid
 ttk.Button(eb, text='Check Gmail login', command=lambda: save() and threading.Thread(target=check_gmail, daemon=True).start()).pack(side='left', padx=8)
 ttk.Button(eb, text='Send test e-mail', command=lambda: save() and threading.Thread(target=send_test, daemon=True).start()).pack(side='left', padx=8)
 ttk.Button(eb, text='Send daily report now', command=lambda: save() and threading.Thread(target=send_daily, daemon=True).start()).pack(side='left')
+ttk.Button(eb, text='Send Leave Status Report now', command=lambda: save() and threading.Thread(target=lsr_send_thread, daemon=True).start()).pack(side='left', padx=8)
 mstat = tk.StringVar(); tk.Label(em_f, textvariable=mstat, bg=BG, fg=INK, font=FN).pack(anchor='w', padx=2)
 
 # ---- Status Board (bottom of the Verification Reports tab): when Employee list / WH / LB were last updated + tick / cross + the reason
@@ -4681,29 +5126,86 @@ def poll():
 LOGIN_REQUIRED = True                                                            # True = the sign-in page comes first; only the Admin / users of Sourcing > Login (and only if Active) can open the program
 
 
+def _pw_row(win, text, var, show='*'):
+    tk.Label(win, text=text, font=('Segoe UI', 9), fg=MUTED, bg='white').pack(anchor='w', padx=22)
+    e = ttk.Entry(win, textvariable=var, show=show, width=32, font=('Segoe UI', 11)); e.pack(padx=22, pady=(0, 6)); return e
+
+
+def signup_dialog(parent=None):
+    """New user: User ID (ST.xxxxx), Name, Password -> a request that goes to the Admin."""
+    win = _dialog('Sign up', parent); v_id, v_nm, v_pw, v_pc, err = (tk.StringVar() for _ in range(5)); first = None
+    tk.Label(win, text='Sign up', font=('Segoe UI', 12, 'bold'), fg=INK, bg='white').pack(anchor='w', padx=22, pady=(16, 2))
+    tk.Label(win, text='Use your Decibel User ID and the same password as in Decibel (the reports are downloaded with it).\nThe Admin must approve the request before you can sign in.',
+             font=('Segoe UI', 9), fg=MUTED, bg='white', justify='left').pack(anchor='w', padx=22, pady=(0, 8))
+    first = _pw_row(win, 'User ID  (ST.123456)', v_id, ''); _pw_row(win, 'Name', v_nm, ''); _pw_row(win, 'Password  (at least 4 characters)', v_pw); _pw_row(win, 'Confirm password', v_pc)
+    tk.Label(win, textvariable=err, font=('Segoe UI', 9), fg=ERROR_RED, bg='white', wraplength=340, justify='left').pack(anchor='w', padx=22)
+
+    def go(_e=None):
+        try:
+            uid, nm, p = uid_norm(v_id.get()), ' '.join(nz(v_nm.get()).split()), nz(v_pw.get())
+            if not uid_ok(uid): err.set('The User ID must look like ST.123456'); return
+            if len(nm) < 3: err.set('Enter your name'); return
+            if len(p) < 4: err.set('The password needs at least 4 characters'); return
+            if p != nz(v_pc.get()): err.set('The two passwords are different'); return
+            ok, msg = users_signup(uid, nm, p)
+        except Exception as e: err.set(f'Sign up error: {e}'); return
+        if not ok: err.set(msg); return
+        win.destroy(); messagebox.showinfo('Sign up', msg, parent=parent); log(f'Sign-up: {uid} ({nm})')
+    bf = tk.Frame(win, bg='white'); bf.pack(anchor='e', padx=22, pady=14)
+    ttk.Button(bf, text='Send request', style='Primary.TButton', command=go).pack(side='left'); ttk.Button(bf, text='Cancel', command=win.destroy).pack(side='left', padx=(8, 0))
+    win.bind('<Return>', go); win.bind('<Escape>', lambda _e: win.destroy())
+    _center(win, parent); win.grab_set(); first.focus_set(); root.wait_window(win)
+
+
+def change_pw_dialog(parent=None, uid0=''):
+    win = _dialog('Change password', parent); v_id, v_old, v_new, v_pc, err = tk.StringVar(value=uid0), tk.StringVar(), tk.StringVar(), tk.StringVar(), tk.StringVar()
+    tk.Label(win, text='Change password', font=('Segoe UI', 12, 'bold'), fg=INK, bg='white').pack(anchor='w', padx=22, pady=(16, 2))
+    tk.Label(win, text='Keep it the same as your Decibel password - the reports are downloaded with it.', font=('Segoe UI', 9), fg=MUTED, bg='white').pack(anchor='w', padx=22, pady=(0, 8))
+    e0 = _pw_row(win, 'User ID', v_id, ''); eo = _pw_row(win, 'Old password', v_old); _pw_row(win, 'New password  (at least 4 characters)', v_new); _pw_row(win, 'Confirm new password', v_pc)
+    if uid0: e0.state(['readonly'])
+    tk.Label(win, textvariable=err, font=('Segoe UI', 9), fg=ERROR_RED, bg='white', wraplength=340, justify='left').pack(anchor='w', padx=22)
+
+    def go(_e=None):
+        try:
+            uid, new = uid_norm(v_id.get()), nz(v_new.get())
+            if not uid: err.set('Enter the User ID'); return
+            if len(new) < 4: err.set('The new password needs at least 4 characters'); return
+            if new != nz(v_pc.get()): err.set('The two new passwords are different'); return
+            ok, msg = users_change_pw(uid, v_old.get(), new)
+        except Exception as e: err.set(f'Error: {e}'); return
+        if not ok: err.set(msg); return
+        if SESSION.get('id') and ukey(SESSION['id']) == ukey(uid): cfg['dc_pass'] = v_new.get().strip(); dc_pass.set(v_new.get().strip())          # the running session keeps working with the new password
+        win.destroy(); messagebox.showinfo('Change password', msg, parent=parent); log(f'Password changed: {uid}')
+    bf = tk.Frame(win, bg='white'); bf.pack(anchor='e', padx=22, pady=14)
+    ttk.Button(bf, text='Change password', style='Primary.TButton', command=go).pack(side='left'); ttk.Button(bf, text='Cancel', command=win.destroy).pack(side='left', padx=(8, 0))
+    win.bind('<Return>', go); win.bind('<Escape>', lambda _e: win.destroy())
+    _center(win, parent); win.grab_set(); (eo if uid0 else e0).focus_set(); root.wait_window(win)
+
+
 def decibel_login_gate():
-    """Sign-in window shown when the exe opens, in the design of the exe. Only the Admin and the users written in Sourcing > Login can sign in."""
+    """Sign-in window shown when the exe opens. Users sign up here, the Admin approves them (Sourcing > Login); the same sign-in then works on every PC that uses the shared data folder."""
     if not LOGIN_REQUIRED: return True                                           # (kept for testing only - the release has LOGIN_REQUIRED = True)
-    adm = cfg.get('dc_admin_user') or {}
-    if not adm.get('id') or not adm.get('pw'): return True                       # no Admin set up yet (first run): nothing to check
+    problem = ''
+    try: users_read()
+    except Exception as e: problem = f'The shared user list could not be opened ({e}). Press \"Data folder\" and choose the right folder.'
     win = tk.Toplevel(root); win.title('Leave Uploader - Sign in'); win.configure(bg=BG); win.resizable(False, False)
     try: win.iconphoto(True, *(_lp_icons or [logo]))
     except Exception: pass
     try:
         if LP_ICO: win.iconbitmap(LP_ICO)                                          # LP icon on the taskbar while the sign-in page is open
     except Exception: pass
-    W, H = 620, 560
-    win.geometry(f'{W}x{H}+{max(0, (win.winfo_screenwidth() - W) // 2)}+{max(0, (win.winfo_screenheight() - H) // 3)}')
+    W, H = 620, 640
+    win.geometry(f'{W}x{H}+{max(0, (win.winfo_screenwidth() - W) // 2)}+{max(0, (win.winfo_screenheight() - H) // 4)}')
     res, tries = {'ok': False}, [0]
-    uid, pw, err, show = tk.StringVar(), tk.StringVar(), tk.StringVar(), tk.BooleanVar(value=False)
+    uid, pw, err, show, where = tk.StringVar(), tk.StringVar(), tk.StringVar(value=problem), tk.BooleanVar(value=False), tk.StringVar()
     hd_ = tk.Frame(win, bg='white'); hd_.pack(fill='x')                          # same header as the main window: logo + title
     if logo: tk.Label(hd_, image=logo, bg='white').pack(side='left', padx=(18, 14), pady=4)
     tb_ = tk.Frame(hd_, bg='white'); tb_.pack(side='left', pady=6)
     tk.Label(tb_, text='Leave Uploader', font=('Segoe UI', 21, 'bold'), fg=INK, bg='white').pack(anchor='w')
     tk.Label(tb_, text='Servis Tyres  |  Leave posting and Decibel verification', font=('Segoe UI', 9), fg=MUTED, bg='white').pack(anchor='w')
     tk.Frame(win, bg=PRIMARY, height=4).pack(fill='x')
-    tk.Label(win, text='Sign in', font=('Segoe UI', 16, 'bold'), fg=INK, bg=BG).pack(pady=(34, 2))
-    tk.Label(win, text='Use your Decibel User ID and Password to open the program', font=('Segoe UI', 9), fg=MUTED, bg=BG).pack(pady=(0, 16))
+    tk.Label(win, text='Sign in', font=('Segoe UI', 16, 'bold'), fg=INK, bg=BG).pack(pady=(30, 2))
+    tk.Label(win, text='Use your User ID (ST.xxxxx) and Password to open the program', font=('Segoe UI', 9), fg=MUTED, bg=BG).pack(pady=(0, 14))
     outer, card = make_card(win, None, px=26, py=22); outer.pack(padx=70, fill='x')
     tk.Label(card, text='User ID', font=FB, fg=INK, bg='white').pack(anchor='w')
     e1 = ttk.Entry(card, textvariable=uid, font=('Segoe UI', 11)); e1.pack(fill='x', pady=(4, 14), ipady=3)
@@ -4712,43 +5214,51 @@ def decibel_login_gate():
     tk.Checkbutton(card, text='Show password', variable=show, bg='white', activebackground='white', fg=MUTED, font=('Segoe UI', 9), bd=0, highlightthickness=0,
                    command=lambda: e2.config(show='' if show.get() else '*')).pack(anchor='w')
     tk.Label(card, textvariable=err, font=('Segoe UI', 9), fg=ERROR_RED, bg='white', wraplength=400, justify='left').pack(anchor='w', pady=(8, 0))
-    def _nz(t):                                                                  # invisible characters / non-breaking spaces / full-width letters copied with an ID or password do not matter
-        import unicodedata
-        t = unicodedata.normalize('NFKC', str(t or '')).replace('\u00a0', ' ')
-        return ''.join(c for c in t if c not in '\u200b\u200c\u200d\u200e\u200f\ufeff').strip()
 
     def _go():
-        u, p = _nz(uid.get()), _nz(pw.get())
+        u, p = uid_norm(uid.get()), nz(pw.get())
         if not u or not p: err.set('Enter the User ID and the Password'); return
-        hit = next(((x, a) for x, a in [(adm, True)] + [(x, False) for x in cfg.get('dc_users', [])] if _nz(x.get('id')).lower() == u.lower()), None)
-        if hit is None:
-            err.set(f'The User ID \"{u}\" is not in the Login list (Sourcing tab > Login). Ask the Admin to add it and press Save.'); return
-        x, is_adm = hit; stored = x.get('pw') or ''
-        ok = stored == pw.get() or _nz(stored) == p
-        if not ok and is_adm and (check_password(p) or check_master(p)): ok = True   # way back in if the Admin password is forgotten: the program password
+        d = users_read(); rec = d['users'].get(ukey(u))
+        if rec is None: err.set(f'The User ID \"{u}\" is not registered. Press \"Sign up\" - the Admin has to approve it.'); return
+        is_adm = rec.get('role') == 'admin'; ok = _pw_ok(rec, p)
+        if not ok and is_adm and (check_password(p) or check_master(p)): ok = True       # way back in if the Admin password is forgotten: the program password
         if not ok:
             tries[0] += 1
             if tries[0] >= 5: win.destroy(); return                              # 5 wrong tries: the program closes
-            err.set(f'Wrong password for {x.get("id", "").strip()}  ({5 - tries[0]} tries left). The password must be the one saved in Sourcing > Login for this User ID.'); pw.set(''); e2.focus_set(); return
-        if not is_adm and not x.get('active', True): err.set('This user is switched off by the Admin (Active is not ticked)'); return
-        SESSION.update(id=x['id'].strip(), admin=is_adm); cfg['dc_user'], cfg['dc_pass'] = x['id'].strip(), stored.strip(); dc_user.set(x['id'].strip()); dc_pass.set(stored.strip())
-        LIST['refused'] = None; res['ok'] = True; log(f'Signed in: {x["id"].strip()}' + (' (Admin)' if is_adm else '')); win.destroy()
+            err.set(f'Wrong password for {rec["id"]}  ({5 - tries[0]} tries left).'); pw.set(''); e2.focus_set(); return
+        if rec.get('status') == 'pending': err.set('Your sign-up request is still waiting for the Admin. Try again after the Admin approved it.'); return
+        if rec.get('status') == 'rejected': err.set('Your sign-up request was rejected by the Admin. You can Sign up again or ask the Admin.'); return
+        if not is_adm and not rec.get('active', True): err.set('This user is switched off by the Admin (Active is not ticked)'); return
+        raw = pw.get().strip()
+        SESSION.update(id=rec['id'], name=rec.get('name', ''), admin=is_adm); cfg['dc_user'], cfg['dc_pass'] = rec['id'], raw; dc_user.set(rec['id']); dc_pass.set(raw)
+        LIST['refused'] = None; res['ok'] = True; log(f'Signed in: {rec["id"]}' + (' (Admin)' if is_adm else '')); win.destroy()
+
     def go(_e=None):
         try: _go()
         except Exception as e: err.set(f'Sign-in error: {e}')                    # never fails silently
     bf_ = tk.Frame(card, bg='white'); bf_.pack(fill='x', pady=(14, 0))
     ttk.Button(bf_, text='Sign In', style='Primary.TButton', command=go).pack(side='right')
     ttk.Button(bf_, text='Exit', command=win.destroy).pack(side='right', padx=(0, 8))
-    tk.Label(win, text='Forgot the password? Ask the Admin (Sourcing tab > Login).  Only users added by the Admin can sign in.', font=('Segoe UI', 9), fg=MUTED, bg=BG).pack(pady=(14, 0))
+    tk.Frame(card, bg=LINE, height=1).pack(fill='x', pady=(16, 10))
+    lk = tk.Frame(card, bg='white'); lk.pack(fill='x')
+
+    def folder():
+        if choose_shared_dir(win): where.set('Data folder: ' + shared_dir()); err.set('')
+    ttk.Button(lk, text='Sign up (new user)', command=lambda: signup_dialog(win)).pack(side='left')
+    ttk.Button(lk, text='Change password', command=lambda: change_pw_dialog(win, uid_norm(uid.get()) if uid_ok(uid_norm(uid.get())) else '')).pack(side='left', padx=8)
+    ttk.Button(lk, text='Data folder', command=folder).pack(side='left')
+    where.set('Data folder: ' + shared_dir())
+    tk.Label(win, textvariable=where, font=('Segoe UI', 8), fg=MUTED, bg=BG, wraplength=520).pack(pady=(10, 0))
+    tk.Label(win, text='New here? Press Sign up. The Admin approves your request, then you can sign in on any PC.', font=('Segoe UI', 9), fg=MUTED, bg=BG).pack(pady=(6, 0))
     win.bind('<Return>', go); win.bind('<Escape>', lambda _e: win.destroy()); win.protocol('WM_DELETE_WINDOW', win.destroy)
-    win.lift(); win.attributes('-topmost', True); win.after(300, lambda: win.attributes('-topmost', False)); win.grab_set(); e1.focus_force()
+    win.lift(); win.attributes('-topmost', True); win.after(300, lambda: win.attributes('-topmost', False)); win.after(100, lambda: set_win_icon(win)); win.grab_set(); e1.focus_force()
     root.wait_window(win)
     return res['ok']
 
 
 root.protocol('WM_DELETE_WINDOW', lambda: (root.iconify(), log('The window cannot be closed - it was minimized. To exit use the Exit button (password).')))
 if decibel_login_gate():
-    root.deiconify(); set_lock(True)
+    root.deiconify(); set_lock(True); set_win_icon(root); root.after(600, lambda: set_win_icon(root)); users_refresh(); root.after(1500, session_watch)
     for _fn in (status_loop, mail_loop, reports_loop): threading.Thread(target=_fn, daemon=True).start()
     load_cached_list()
     poll(); root.mainloop()
@@ -4764,3 +5274,4 @@ else:
 # build 2026-12-09 (Sign-in page switched ON: the exe opens only after the Admin or one of the 5 users signs in; wrong ID / password / switched-off user = the program does not open)
 # build 2026-12-09 (Sourcing: third checkbox "Email" shows the Email settings - daily e-mail, sender account, Save / Check Gmail login / Send test / Send daily report now)
 # build 2026-12-09 (sign-in: tolerant compare + exact reason; Show passwords for the Admin; LP .ico written at start and used for every window / taskbar)
+# build 2026-12-10 (LP icon: real BMP .ico + WM_SETICON; sign-up + Admin approval + Active; shared users for every PC; Change password; dashboard Search Records; daily Leave Status Report e-mail)
