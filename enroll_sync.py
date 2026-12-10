@@ -128,6 +128,52 @@ def set_shared_dir(d):
     cfg['shared_dir'] = str(d).strip(); save_json(CFG_FILE, cfg)
 
 
+def shared_is_set(): return bool((cfg.get('shared_dir') or SHARED_DEFAULT or '').strip())
+
+
+def shared_test(path):
+    """Tries to write / read / delete a small file in the folder -> (True, '') or (False, reason)."""
+    path = str(path or '').strip().strip('"').strip("'")
+    if not path: return False, 'Enter the path of the server folder.'
+    try:
+        os.makedirs(path, exist_ok=True); t = os.path.join(path, f'_test_{os.getpid()}.tmp')
+        with open(t, 'w') as f: f.write('ok')
+        with open(t) as f: assert f.read() == 'ok'
+        os.remove(t)
+    except Exception as e: return False, f'This folder cannot be used: {e}'
+    return True, ''
+
+
+def shared_apply(path):
+    """Test the folder, remember it on this PC, open (or create) the user list in it -> (ok, message)."""
+    ok, msg = shared_test(path)
+    if not ok: return False, msg
+    set_shared_dir(str(path).strip().strip('"').strip("'"))
+    try: n = len(users_read()['users'])
+    except Exception as e: return False, f'The folder works but the user list could not be opened: {e}'
+    return True, f'Connected to the server folder. {n} user(s) found.'
+
+
+def app_dir():
+    import sys
+    return os.path.dirname(os.path.abspath(sys.executable if getattr(sys, 'frozen', False) else __file__))
+
+
+def setup_import():
+    """A setup file (*.lus) made by the Admin, lying beside the exe (or given as an argument), tells this PC which server folder to use. Returns a message or ''."""
+    import glob, sys
+    files = [a for a in sys.argv[1:] if a.lower().endswith('.lus') and os.path.isfile(a)] + sorted(glob.glob(os.path.join(app_dir(), '*.lus')))
+    for p in files:
+        d = load_json(p, None)
+        if not isinstance(d, dict) or d.get('type') != 'LeaveUploaderSetup' or not str(d.get('server_folder', '')).strip(): continue
+        path = str(d['server_folder']).strip()
+        if shared_is_set() and os.path.normcase(os.path.normpath(shared_dir())) == os.path.normcase(os.path.normpath(path)): return ''
+        set_shared_dir(path); log(f'Server folder set from the setup file: {path}')
+        ok, msg = shared_test(path)
+        return 'This PC was set up from the Admin setup file.' + ('' if ok else ' The server folder is not reachable right now: ' + msg)
+    return ''
+
+
 class _FLock:
     """Tiny lock file so two PCs never write the same shared file at the same moment."""
     def __init__(self, path): self.p = path + '.lock'
@@ -219,6 +265,22 @@ def users_update(fn):
 
 
 def _pw_ok(rec, pw): return hmac.compare_digest(_hash(nz(pw), bytes.fromhex(rec['salt'])), rec['hash'])
+
+
+def prot_info():
+    """The protection password (set by the Admin only) lives in the shared file: {'salt','hash','set_by','set_on'} or None."""
+    return (users_read().get('settings') or {}).get('prot')
+
+
+def prot_set(new, by):
+    def fn(d):
+        salt = os.urandom(16); d.setdefault('settings', {})['prot'] = {'salt': salt.hex(), 'hash': _hash(nz(new), salt), 'set_by': by, 'set_on': _now()}
+    users_update(fn)
+
+
+def prot_ok(p):
+    st = prot_info()
+    return bool(st) and hmac.compare_digest(_hash(nz(p), bytes.fromhex(st['salt'])), st['hash'])
 
 
 def users_signup(uid, name, pw):
@@ -1500,9 +1562,40 @@ def _locked_msg():
     return False
 
 
+def _verify_session(p):
+    """The protection password set by the Admin. The Admin may also use his own sign-in password or the reset key (so he can never lock himself out)."""
+    try:
+        if prot_ok(p): return True
+        if SESSION.get('admin'):
+            rec = users_read()['users'].get(ukey(SESSION.get('id', '')))
+            return bool(rec and _pw_ok(rec, p)) or check_master(nz(p)) or check_password(nz(p))
+    except Exception: pass
+    return False
+
+
 def ask_password(why='This action', login=False):
-    """Password protection removed: every action that used to need a password is now allowed straight away."""
-    return True
+    """Everything except the Dashboard (other tabs, Unlock to edit, Save of changed settings, Stop, Exit) needs the PROTECTION password. Only the Admin sets it; users cannot change it."""
+    if not LOGIN_REQUIRED or not SESSION.get('id'): return True
+    try: is_set = bool(prot_info())
+    except Exception: is_set = True
+    if not is_set:
+        if SESSION.get('admin'): return True                                     # nothing to enter until the Admin has set it (Sourcing > Login > Protection password)
+        messagebox.showwarning('Password', 'The Admin has not set the protection password yet. Ask the Admin.', parent=root if root.winfo_viewable() else None); return False
+    if _locked_msg(): return False
+    win = _dialog('Password', root if root.winfo_viewable() else None); pw, err, res = tk.StringVar(), tk.StringVar(), {'ok': False}
+    tk.Label(win, text='Enter the password', font=('Segoe UI', 12, 'bold'), fg=INK, bg='white').pack(anchor='w', padx=22, pady=(16, 2))
+    tk.Label(win, text=f'{why}\n(the password is set by the Admin)', font=('Segoe UI', 9), fg=MUTED, bg='white', justify='left', wraplength=340).pack(anchor='w', padx=22, pady=(0, 8))
+    e = ttk.Entry(win, textvariable=pw, show='*', width=32, font=('Segoe UI', 11)); e.pack(padx=22, pady=(0, 6))
+    tk.Label(win, textvariable=err, font=('Segoe UI', 9), fg=ERROR_RED, bg='white').pack(anchor='w', padx=22)
+
+    def go(_e=None):
+        if _verify_session(pw.get()): PW_FAIL['n'] = 0; res['ok'] = True; win.destroy()
+        else: pw.set(''); _wrong(win, err)
+    bf = tk.Frame(win, bg='white'); bf.pack(anchor='e', padx=22, pady=14)
+    ttk.Button(bf, text='OK', style='Primary.TButton', command=go).pack(side='left'); ttk.Button(bf, text='Cancel', command=win.destroy).pack(side='left', padx=(8, 0))
+    win.bind('<Return>', go); win.bind('<Escape>', lambda _e: win.destroy())
+    _center(win, root if root.winfo_viewable() else None); win.grab_set(); e.focus_set(); root.wait_window(win)
+    return res['ok']
 
 
 def reset_password(parent=None):
@@ -1996,9 +2089,16 @@ note(l1, 'New users sign up on the sign-in page with their User ID (ST.xxxxx), N
          'The users are kept in the shared data folder, so the same sign-in works on every PC that uses that folder.').pack(anchor='w', pady=(0, 8))
 us_dir_v, us_msg = tk.StringVar(), tk.StringVar()
 _dr = tk.Frame(l1, bg='white'); _dr.pack(fill='x', pady=(0, 6))
-lbl(_dr, 'Shared data folder', fg=INK, font=FB, width=18, anchor='w').pack(side='left')
-tk.Label(_dr, textvariable=us_dir_v, bg='white', fg=MUTED, font=('Segoe UI', 9), anchor='w').pack(side='left')
-ttk.Button(_dr, text='Change folder', command=lambda: choose_shared_dir()).pack(side='right')
+lbl(_dr, 'Server folder', fg=INK, font=FB, width=14, anchor='w').pack(side='left')
+_de = ttk.Entry(_dr, textvariable=us_dir_v); _de.pack(side='left', fill='x', expand=True, padx=(0, 8)); ADMIN_W.add(str(_de))
+ttk.Button(_dr, text='Browse', command=lambda: choose_shared_dir()).pack(side='right')
+ttk.Button(_dr, text='Save & connect', style='Primary.TButton', command=lambda: ui_dir_apply()).pack(side='right', padx=(0, 6))
+us_prot_v = tk.StringVar()
+_pr = tk.Frame(l1, bg='white'); _pr.pack(fill='x', pady=(0, 6))
+_pb = ttk.Button(_pr, text='Set / change protection password', command=lambda: ui_prot_set()); _pb.pack(side='left'); ADMIN_W.add(str(_pb))
+tk.Label(_pr, textvariable=us_prot_v, bg='white', fg=MUTED, font=('Segoe UI', 9)).pack(side='left', padx=10)
+_sr_ = ttk.Button(l1, text='Create setup for another PC', command=lambda: create_setup_package()); _sr_.pack(anchor='w', pady=(0, 8)); ADMIN_W.add(str(_sr_))
+note(l1, 'Type the path of the shared folder on the server, e.g.  \\\\SERVER\\LeaveUploaderData  (or the folder of a mapped drive), then press Save & connect. For another PC press "Create setup for another PC": the Admin gives that setup to the user, so nobody types the path.').pack(anchor='w', pady=(0, 6))
 tk.Label(l1, textvariable=us_msg, bg='white', fg=ERROR_RED, font=('Segoe UI', 9), anchor='w', justify='left', wraplength=900).pack(anchor='w')
 pend_box = tk.Frame(l1, bg='white'); pend_box.pack(fill='x')
 tk.Frame(l1, bg=LINE, height=1).pack(fill='x', pady=8)
@@ -2006,12 +2106,51 @@ list_box = tk.Frame(l1, bg='white'); list_box.pack(fill='x')
 
 
 def choose_shared_dir(parent=None):
-    d = filedialog.askdirectory(parent=parent or root, title='Shared data folder (the SAME folder on every PC)', initialdir=shared_dir())
-    if not d: return False
-    d = os.path.normpath(d)
-    try: set_shared_dir(d); users_read()
-    except Exception as e: messagebox.showerror('Shared data folder', f'This folder cannot be used:\n{e}', parent=parent or root); return False
-    log(f'Shared data folder: {d}'); users_refresh(); return True
+    d = filedialog.askdirectory(parent=parent or root, title='Server folder (the SAME folder on every PC)', initialdir=shared_dir())
+    if d: us_dir_v.set(os.path.normpath(d))
+    return bool(d)
+
+
+def ui_dir_apply():
+    ok, msg = shared_apply(us_dir_v.get())
+    if ok: log(f'Server folder: {shared_dir()}'); users_refresh(); messagebox.showinfo('Server folder', msg, parent=root)
+    else: messagebox.showerror('Server folder', msg, parent=root)
+
+
+def ui_prot_set():
+    if not SESSION.get('admin'): messagebox.showinfo('Protection password', 'Only the Admin can set the protection password.', parent=root); return
+    p1 = simpledialog.askstring('Protection password', 'New protection password  (at least 4 characters)\nEveryone needs it for the Sourcing tab, Unlock to edit, Stop and Exit.', show='*', parent=root)
+    if p1 is None: return
+    if len(nz(p1)) < 4: messagebox.showwarning('Protection password', 'At least 4 characters, please.', parent=root); return
+    p2 = simpledialog.askstring('Protection password', 'Type it again to confirm', show='*', parent=root)
+    if p2 is None: return
+    if nz(p1) != nz(p2): messagebox.showwarning('Protection password', 'The two entries are different - nothing was changed.', parent=root); return
+    try: prot_set(p1, SESSION.get('id', '')); log(f'Protection password set by {SESSION.get("id", "")}'); us_prot_v.set('Protection password: set'); messagebox.showinfo('Protection password', 'The protection password is saved. Tell it only to the people who may use the Sourcing tab and edit settings.', parent=root)
+    except Exception as e: us_msg.set(f'Could not save: {e}')
+
+
+def create_setup_package():
+    """The Admin makes the files for another PC: a setup file with the server folder (+ the exe and Install.bat when this is the exe)."""
+    import sys
+    if not shared_is_set(): messagebox.showinfo('Setup for another PC', 'Save the server folder first (Save & connect).', parent=root); return
+    out = filedialog.askdirectory(parent=root, title='Folder where the setup for the other PC is created (a server folder is fine)')
+    if not out: return
+    try:
+        folder = os.path.join(out, 'LeaveUploader_Setup'); os.makedirs(folder, exist_ok=True)
+        save_json(os.path.join(folder, 'LeaveUploader_Setup.lus'), {'type': 'LeaveUploaderSetup', 'server_folder': shared_dir(), 'created_by': SESSION.get('id', ''), 'created_on': _now()})
+        if getattr(sys, 'frozen', False):
+            name = os.path.basename(sys.executable); shutil.copy2(sys.executable, os.path.join(folder, name))
+            bat = ('@echo off\r\nset "DEST=%LOCALAPPDATA%\\LeaveUploader"\r\nmkdir "%DEST%" 2>nul\r\ncopy /Y "%~dp0@EXE@" "%DEST%\\" >nul\r\ncopy /Y "%~dp0LeaveUploader_Setup.lus" "%DEST%\\" >nul\r\n'
+                   'powershell -NoProfile -ExecutionPolicy Bypass -Command "$s=(New-Object -ComObject WScript.Shell).CreateShortcut([Environment]::GetFolderPath(\'Desktop\')+\'\\Leave Uploader.lnk\'); $s.TargetPath=\'%DEST%\\@EXE@\'; $s.WorkingDirectory=\'%DEST%\'; $s.Save()"\r\n'
+                   'start "" "%DEST%\\@EXE@"\r\n').replace('@EXE@', name)
+            with open(os.path.join(folder, 'Install.bat'), 'w', newline='') as f: f.write(bat)
+            how = 'On the other PC: open this folder and double-click Install.bat. It copies the program, puts a shortcut on the Desktop and opens it.\nThe folder can also be put on the server and opened from the other PC.'
+        else: how = 'Put LeaveUploader_Setup.lus in the same folder as the exe on the other PC and open the exe.'
+    except Exception as e: messagebox.showerror('Setup for another PC', f'The setup could not be created:\n{e}', parent=root); return
+    log(f'Setup for another PC created: {folder}')
+    messagebox.showinfo('Setup for another PC', f'Created:\n{folder}\n\n{how}\n\nThe user then presses Sign up and you approve the request here.', parent=root)
+    try: os.startfile(folder)
+    except Exception: pass
 
 
 def ui_decide(uid, ok):
@@ -2037,6 +2176,8 @@ def users_refresh():
     for f in (pend_box, list_box):
         for c in f.winfo_children(): c.destroy()
     us_dir_v.set(shared_dir())
+    try: us_prot_v.set('Protection password: ' + ('set' if prot_info() else 'NOT set - set it now'))
+    except Exception: us_prot_v.set('')
     if not SESSION.get('admin'):
         tk.Label(pend_box, text='Only the Admin can see and change the users.', font=FN, fg=MUTED, bg='white').pack(anchor='w'); return
     try: d = users_read()
@@ -5182,19 +5323,45 @@ def change_pw_dialog(parent=None, uid0=''):
     _center(win, parent); win.grab_set(); (eo if uid0 else e0).focus_set(); root.wait_window(win)
 
 
+def server_folder_dialog(parent=None):
+    """Admin only (needs the reset key): sets the server folder on this PC - used for the very first set-up, or when the server is not reachable."""
+    key = simpledialog.askstring('Admin setup', 'Enter the reset key', show='*', parent=parent)
+    if key is None: return False
+    if not check_master(key): messagebox.showerror('Admin setup', 'Wrong reset key.', parent=parent); return False
+    win = _dialog('Server folder', parent); v = tk.StringVar(value=shared_dir() if shared_is_set() else ''); res = {'ok': False}
+    tk.Label(win, text='Server folder', font=('Segoe UI', 12, 'bold'), fg=INK, bg='white').pack(anchor='w', padx=22, pady=(16, 2))
+    tk.Label(win, text='Path of the shared folder on the server, e.g.  \\\\\\\\SERVER\\\\LeaveUploaderData', font=('Segoe UI', 9), fg=MUTED, bg='white').pack(anchor='w', padx=22, pady=(0, 8))
+    e = ttk.Entry(win, textvariable=v, width=48, font=('Segoe UI', 10)); e.pack(padx=22, pady=(0, 6))
+
+    def go(_e=None):
+        ok, msg = shared_apply(v.get())
+        if ok: res['ok'] = True; win.destroy(); messagebox.showinfo('Server folder', msg, parent=parent)
+        else: messagebox.showerror('Server folder', msg, parent=win)
+
+    def browse():
+        d = filedialog.askdirectory(parent=win, title='Server folder')
+        if d: v.set(os.path.normpath(d))
+    bf = tk.Frame(win, bg='white'); bf.pack(anchor='e', padx=22, pady=14)
+    ttk.Button(bf, text='Save & connect', style='Primary.TButton', command=go).pack(side='left'); ttk.Button(bf, text='Browse', command=browse).pack(side='left', padx=8); ttk.Button(bf, text='Cancel', command=win.destroy).pack(side='left')
+    win.bind('<Return>', go); win.bind('<Escape>', lambda _e: win.destroy())
+    _center(win, parent); win.grab_set(); e.focus_set(); root.wait_window(win); return res['ok']
+
+
 def decibel_login_gate():
     """Sign-in window shown when the exe opens. Users sign up here, the Admin approves them (Sourcing > Login); the same sign-in then works on every PC that uses the shared data folder."""
     if not LOGIN_REQUIRED: return True                                           # (kept for testing only - the release has LOGIN_REQUIRED = True)
-    problem = ''
-    try: users_read()
-    except Exception as e: problem = f'The shared user list could not be opened ({e}). Press \"Data folder\" and choose the right folder.'
+    problem = setup_import()
+    if not shared_is_set(): problem = 'This PC is not set up yet. Ask the Admin for the setup (Install.bat / LeaveUploader_Setup.lus) and run it.'
+    else:
+        try: users_read()
+        except Exception as e: problem = (problem + ' ' if problem else '') + f'The server could not be reached ({e}). Check the network and try again.'
     win = tk.Toplevel(root); win.title('Leave Uploader - Sign in'); win.configure(bg=BG); win.resizable(False, False)
     try: win.iconphoto(True, *(_lp_icons or [logo]))
     except Exception: pass
     try:
         if LP_ICO: win.iconbitmap(LP_ICO)                                          # LP icon on the taskbar while the sign-in page is open
     except Exception: pass
-    W, H = 620, 640
+    W, H = 620, 690
     win.geometry(f'{W}x{H}+{max(0, (win.winfo_screenwidth() - W) // 2)}+{max(0, (win.winfo_screenheight() - H) // 4)}')
     res, tries = {'ok': False}, [0]
     uid, pw, err, show, where = tk.StringVar(), tk.StringVar(), tk.StringVar(value=problem), tk.BooleanVar(value=False), tk.StringVar()
@@ -5216,6 +5383,7 @@ def decibel_login_gate():
     tk.Label(card, textvariable=err, font=('Segoe UI', 9), fg=ERROR_RED, bg='white', wraplength=400, justify='left').pack(anchor='w', pady=(8, 0))
 
     def _go():
+        if not shared_is_set(): err.set('This PC is not set up yet. Ask the Admin for the setup.'); return
         u, p = uid_norm(uid.get()), nz(pw.get())
         if not u or not p: err.set('Enter the User ID and the Password'); return
         d = users_read(); rec = d['users'].get(ukey(u))
@@ -5242,14 +5410,13 @@ def decibel_login_gate():
     tk.Frame(card, bg=LINE, height=1).pack(fill='x', pady=(16, 10))
     lk = tk.Frame(card, bg='white'); lk.pack(fill='x')
 
-    def folder():
-        if choose_shared_dir(win): where.set('Data folder: ' + shared_dir()); err.set('')
-    ttk.Button(lk, text='Sign up (new user)', command=lambda: signup_dialog(win)).pack(side='left')
-    ttk.Button(lk, text='Change password', command=lambda: change_pw_dialog(win, uid_norm(uid.get()) if uid_ok(uid_norm(uid.get())) else '')).pack(side='left', padx=8)
-    ttk.Button(lk, text='Data folder', command=folder).pack(side='left')
-    where.set('Data folder: ' + shared_dir())
-    tk.Label(win, textvariable=where, font=('Segoe UI', 8), fg=MUTED, bg=BG, wraplength=520).pack(pady=(10, 0))
-    tk.Label(win, text='New here? Press Sign up. The Admin approves your request, then you can sign in on any PC.', font=('Segoe UI', 9), fg=MUTED, bg=BG).pack(pady=(6, 0))
+    def need_dir():
+        if not shared_is_set(): err.set('This PC is not set up yet. Ask the Admin for the setup (Install.bat / LeaveUploader_Setup.lus).'); return True
+        return False
+    ttk.Button(lk, text='Sign up (new user)', command=lambda: None if need_dir() else signup_dialog(win)).pack(side='left')
+    ttk.Button(lk, text='Change password', command=lambda: None if need_dir() else change_pw_dialog(win, uid_norm(uid.get()) if uid_ok(uid_norm(uid.get())) else '')).pack(side='left', padx=8)
+    tk.Label(win, text='New here? Press Sign up. The Admin approves your request, then you can sign in on any PC.', font=('Segoe UI', 9), fg=MUTED, bg=BG).pack(pady=(14, 0))
+    if problem: ttk.Button(win, text='Admin setup', command=lambda: (server_folder_dialog(win), err.set('') if shared_is_set() else None)).pack(pady=(14, 0))     # only while the PC is not connected; needs the reset key
     win.bind('<Return>', go); win.bind('<Escape>', lambda _e: win.destroy()); win.protocol('WM_DELETE_WINDOW', win.destroy)
     win.lift(); win.attributes('-topmost', True); win.after(300, lambda: win.attributes('-topmost', False)); win.after(100, lambda: set_win_icon(win)); win.grab_set(); e1.focus_force()
     root.wait_window(win)
