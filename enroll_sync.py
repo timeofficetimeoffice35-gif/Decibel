@@ -5323,11 +5323,13 @@ def change_pw_dialog(parent=None, uid0=''):
     _center(win, parent); win.grab_set(); (eo if uid0 else e0).focus_set(); root.wait_window(win)
 
 
-def server_folder_dialog(parent=None):
+def server_folder_dialog(parent=None, skip_key=False):
     """Admin only (needs the reset key): sets the server folder on this PC - used for the very first set-up, or when the server is not reachable."""
-    key = simpledialog.askstring('Admin setup', 'Enter the reset key', show='*', parent=parent)
-    if key is None: return False
-    if not check_master(key): messagebox.showerror('Admin setup', 'Wrong reset key.', parent=parent); return False
+    if not skip_key:
+        key = simpledialog.askstring('Admin setup', 'Enter the reset key (or the Admin password of this PC)', show='*', parent=parent)
+        if key is None: return False
+        la = cfg.get('dc_admin_user') or {}
+        if not (check_master(key) or (la.get('pw') and nz(la['pw']) == nz(key))): messagebox.showerror('Admin setup', 'Wrong key.', parent=parent); return False
     win = _dialog('Server folder', parent); v = tk.StringVar(value=shared_dir() if shared_is_set() else ''); res = {'ok': False}
     tk.Label(win, text='Server folder', font=('Segoe UI', 12, 'bold'), fg=INK, bg='white').pack(anchor='w', padx=22, pady=(16, 2))
     tk.Label(win, text='Path of the shared folder on the server, e.g.  \\\\\\\\SERVER\\\\LeaveUploaderData', font=('Segoe UI', 9), fg=MUTED, bg='white').pack(anchor='w', padx=22, pady=(0, 8))
@@ -5383,8 +5385,13 @@ def decibel_login_gate():
     tk.Label(card, textvariable=err, font=('Segoe UI', 9), fg=ERROR_RED, bg='white', wraplength=400, justify='left').pack(anchor='w', pady=(8, 0))
 
     def _go():
-        if not shared_is_set(): err.set('This PC is not set up yet. Ask the Admin for the setup.'); return
         u, p = uid_norm(uid.get()), nz(pw.get())
+        if not shared_is_set():
+            la = cfg.get('dc_admin_user') or {}                                  # the Admin of the older version signs in once with his old User ID / Password and chooses the server folder
+            if u and p and la.get('id') and ukey(la['id']) == ukey(u) and nz(la.get('pw')) == p:
+                if not server_folder_dialog(win, skip_key=True): err.set('The server folder was not set. It is needed once on this PC.'); return
+                err.set('')
+            else: err.set('This PC is not set up yet. Ask the Admin for the setup.'); return
         if not u or not p: err.set('Enter the User ID and the Password'); return
         d = users_read(); rec = d['users'].get(ukey(u))
         if rec is None: err.set(f'The User ID \"{u}\" is not registered. Press \"Sign up\" - the Admin has to approve it.'); return
