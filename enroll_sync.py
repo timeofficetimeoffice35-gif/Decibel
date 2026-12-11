@@ -3109,7 +3109,7 @@ def lu_rows_from_sheet(raw, kind):
             if 'EmployeeId' not in col or 'FromDate' not in col: continue
             if kind == 'leave' and 'LeaveType' not in col: continue                                    # 'cpl' / 'delete' mails may have no Leave Type column
             out, bad, fmt = [], [], cfg.get('lu_date_fmt') or '%d-%b-%Y'
-            uid = (cfg.get('lu_userid') or cfg.get('dc_user') or '').strip()
+            uid = (SESSION.get('id') or cfg.get('dc_user') or '').strip()
             for n, r in enumerate(sheet[i + 1:], i + 2):
                 rv = lambda k: (r[col[k]] if k in col and col[k] < len(r) else None)
                 eid = lu_cell(rv('EmployeeId'))
@@ -3568,7 +3568,7 @@ def ld_rows_from_text(subj, text, recv=None):
     problems, glob = [], ld_dates(top) or ld_dates(blob)
     if not glob and recv: glob = [recv]; problems.append(f'no date in the mail - the mail date {recv:%d-%b-%Y} was used')
     if not glob: return [], ['no date found in the mail text']
-    fmt, uid, out = cfg.get('lu_date_fmt') or '%d-%b-%Y', (cfg.get('lu_userid') or cfg.get('dc_user') or '').strip(), []
+    fmt, uid, out = cfg.get('lu_date_fmt') or '%d-%b-%Y', (SESSION.get('id') or cfg.get('dc_user') or '').strip(), []
     for eid, ln in ids:
         ds = ld_dates(ln) or glob; d1, d2 = min(ds), max(ds)
         out.append(['', eid, '', d1.strftime(fmt), d2.strftime(fmt), str((d2 - d1).days + 1), '', '', '', '', uid])
@@ -3871,8 +3871,9 @@ def lp_stage1(path, upl=True):
                 if lp_is_cp(r['type']): rej.append({'show': [r['id'], fd0(d, r['leave']), fd0(d, r['leave']), '0', 'OT Date missing / invalid'], 'file': [r['id'], r['type'], r['leave'], r['ot'], 'OT Date missing / invalid']})
                 else: items.append({'avc': [r['id'], lp_us(r['leave']), r['type'], r['ot']], 'cp': False, 'status': 'Other leave', 'show': [r['id'], fd0(d, r['leave']), fd0(d, r['leave']), '1'], 'src': r})
             LP_Q.put(('a1', {'upl': True, 'ses': None, 'form': None, 'over': {}, 'btn': None, 'items': items, 'rej': rej, 'fixed': 0, 'range': None, 'page': ''})); return
-        who = (cfg.get('dc_user', ''), cfg.get('dc_pass', ''))
-        if not all(who): raise ValueError('enter the Decibel User ID and Password in the Login section (Sourcing tab)')
+        who, how = LP_STATE.get('cpl_who') or lp_cpl_who(), LP_STATE.get('cpl_as', 'Self')          # chosen on the main thread when the file was picked. Self = the User ID that signed in, Admin = the Admin ID saved with the 'Admin ID' button
+        if not all(who): raise ValueError('the Admin Decibel User ID / Password is not saved yet - the Admin has to press the "Admin ID" button next to CPL Balance' if how == 'Admin' else 'enter the Decibel User ID and Password in the Login section (Sourcing tab)')
+        log(f'Leave Posting [CPL Balance]: logging in to Decibel as {who[0]} ({how})')
         ses = DcSession(*who); ses.timeout = 180; dc_enter(ses, LP_URL); form = lp_form(ses)
         if form is None: lp_dump(ses, 'form not found'); raise ValueError('CPL Entitlement page not recognised - saved as last_cplentitlement.html in the EnrollSync settings folder')
         sel = next((e for e in form['els'] if e['t'] == 'select' and (e.get('n') or '').endswith('ddl_Client')), None)
@@ -3962,7 +3963,7 @@ def lp_remark(avc):
 def lp_lu_row(avc):
     """AVC_Upload row (Emp ID, Attendance Date, Leave Type, Remarks) -> the 11 LeaveUplift columns.
     The 7 required ones are always filled: EmpIndex (LB report), EmpID, LeaveType (code), FromDate, ToDate, TotalDays, Remarks."""
-    d = lp_date(avc[1]); fmt = cfg.get('lu_date_fmt') or '%d-%b-%Y'; uid = (cfg.get('lu_userid') or cfg.get('dc_user') or '').strip()
+    d = lp_date(avc[1]); fmt = cfg.get('lu_date_fmt') or '%d-%b-%Y'; uid = (SESSION.get('id') or cfg.get('dc_user') or '').strip()
     if d is None: return None
     if lp_is_cp(avc[2]): c_ = str(cfg.get('lu_cpl_type') or '').strip(); lt = '9' if c_.upper() in ('', 'CPL') else c_          # Decibel wants the leave-type CODE (9 = Compensatory Leave), not the word CPL
     else: code = lp_ltype(avc[2])[0]; lt = code or avc[2]                                      # 1 / 2 / 3 / 5 ... as in the template
@@ -4369,6 +4370,61 @@ lp_xl_btn = ttk.Button(lp_bar, text='Export to Excel', command=lp_export_grid); 
 ttk.Button(lp_bar, text='\u21bb Refresh', command=lambda: lp_refresh()).pack(side='left', padx=(10, 0))
 lp_cpl_v, lp_upl_v = tk.BooleanVar(value=True), tk.BooleanVar(value=True)                              # which parts of the process run for the next template
 ttk.Checkbutton(lp_bar, text='CPL Balance', variable=lp_cpl_v, style='Card.TCheckbutton').pack(side='left', padx=(18, 0))
+lp_cpl_login_v = tk.StringVar(value='Self')                                                           # CPL balance login: Self = who signed in, Admin = the saved Admin ID. Leave Posting always uses the User ID that signed in.
+tk.Label(lp_bar, text='CPL login:', font=('Segoe UI', 9), fg=MUTED, bg=BG).pack(side='left', padx=(10, 3))
+ttk.Combobox(lp_bar, textvariable=lp_cpl_login_v, values=('Self', 'Admin'), state='readonly', width=7).pack(side='left')
+
+
+def _cpl_x(b, enc):
+    import base64
+    k = hashlib.sha256(b'LeaveUploader-CPL-admin').digest()
+    if enc: return base64.b64encode(bytes(c ^ k[i % 32] for i, c in enumerate(b.encode('utf-8')))).decode('ascii')
+    return bytes(c ^ k[i % 32] for i, c in enumerate(base64.b64decode(b))).decode('utf-8')
+
+
+def cpl_admin_get():
+    """The Admin Decibel ID / Password for CPL Balance, kept in the SHARED user file -> every PC has the same one. Returns (id, pw) or ('', '')."""
+    try:
+        a = (users_read().get('settings') or {}).get('cpl_admin') or {}
+        if a.get('id') and a.get('pw'): return a['id'], _cpl_x(a['pw'], False)
+    except Exception as e: log(f'CPL Admin ID could not be read from the shared folder: {e}')
+    return '', ''
+
+
+def cpl_admin_set(uid, pw, by):
+    def fn(d): d.setdefault('settings', {})['cpl_admin'] = {'id': uid, 'pw': _cpl_x(pw, True), 'set_by': by, 'set_on': _now()}
+    users_update(fn)
+
+
+def lp_cpl_who():
+    """(User ID, Password) used ONLY for the CPL Entitlement (CPL Balance) page."""
+    if lp_cpl_login_v.get() == 'Admin':
+        return cpl_admin_get()                                                                  # set once by the Admin, the same on every PC
+    return (cfg.get('dc_user', ''), cfg.get('dc_pass', ''))
+
+
+def lp_admin_id_dialog():
+    """Change the Admin Decibel User ID / Password that the 'Admin' option of CPL login uses (needs the protection password)."""
+    if not SESSION.get('admin'): messagebox.showinfo('Admin ID', 'Only the Admin can change the Admin ID. It is saved in the shared folder, so every PC uses it.', parent=root); return
+    a = dict(zip(('id', 'pw'), cpl_admin_get()))
+    win = tk.Toplevel(root); win.title('Admin ID (CPL Balance)'); win.configure(bg='white'); win.resizable(False, False); win.transient(root)
+    u_v, p_v, sh = tk.StringVar(value=a.get('id', '')), tk.StringVar(value=a.get('pw', '')), tk.BooleanVar(value=False)
+    tk.Label(win, text='Decibel User ID and Password of the Admin.\nSaved in the shared folder: every PC uses it when\n\"CPL login\" is set to Admin.', bg='white', fg=MUTED, font=('Segoe UI', 9), justify='left').grid(row=0, column=0, columnspan=2, padx=16, pady=(14, 8), sticky='w')
+    tk.Label(win, text='Admin User ID', bg='white', font=('Segoe UI', 9)).grid(row=1, column=0, padx=(16, 6), pady=4, sticky='w'); ttk.Entry(win, textvariable=u_v, width=24).grid(row=1, column=1, padx=(0, 16), pady=4)
+    tk.Label(win, text='Password', bg='white', font=('Segoe UI', 9)).grid(row=2, column=0, padx=(16, 6), pady=4, sticky='w'); pe = ttk.Entry(win, textvariable=p_v, width=24, show='*'); pe.grid(row=2, column=1, padx=(0, 16), pady=4)
+    tk.Checkbutton(win, text='Show', variable=sh, bg='white', bd=0, highlightthickness=0, command=lambda: pe.config(show='' if sh.get() else '*')).grid(row=3, column=1, sticky='w')
+
+    def ok():
+        if not u_v.get().strip() or not p_v.get().strip(): messagebox.showwarning('Admin ID', 'Enter both the User ID and the Password.', parent=win); return
+        try: cpl_admin_set(uid_norm(u_v.get().strip()), p_v.get().strip(), SESSION.get('id', ''))
+        except Exception as e: messagebox.showerror('Admin ID', f'Could not save in the shared folder: {e}', parent=win); return
+        log(f'CPL Balance Admin ID changed to {uid_norm(u_v.get().strip())} by {SESSION.get("id", "")} (saved in the shared folder, valid on every PC)'); win.destroy()
+    bf = tk.Frame(win, bg='white'); bf.grid(row=4, column=0, columnspan=2, pady=(10, 14))
+    ttk.Button(bf, text='Save', style='Primary.TButton', command=ok).pack(side='left', padx=4); ttk.Button(bf, text='Cancel', command=win.destroy).pack(side='left', padx=4)
+    _center(win, root); win.grab_set(); win.focus_force()
+
+
+ttk.Button(lp_bar, text='Admin ID', command=lp_admin_id_dialog).pack(side='left', padx=(6, 0))
 ttk.Checkbutton(lp_bar, text='Leave Posting', variable=lp_upl_v, style='Card.TCheckbutton').pack(side='left', padx=(10, 0))
 lp_choose_btn = ttk.Button(lp_bar, text='Choose File', style='Primary.TButton', command=lambda: lp_choose()); lp_choose_btn.pack(side='right'); lp_file.pack(side='right', padx=(0, 10))
 lp_gate = {'ok': None}
@@ -4480,6 +4536,7 @@ def lp_choose():
     for b in (LP1, LP2, LP3, LP4): b.clear()
     LP_REM.clear()
     LP_STATE.update(busy=True, file=os.path.basename(path), ctx=None, jobs=[], lv_total=0); lp_xl_btn.state(['disabled']); lp_out.config(text='', cursor=''); lp_file.config(text=LP_STATE['file'], fg=INK); LP_STATE['mode'] = ('CPL Balance + Leave Uplift' if cpl_on and upl_on else 'CPL Balance' if cpl_on else 'Leave Uplift')
+    LP_STATE['cpl_who'], LP_STATE['cpl_as'] = lp_cpl_who(), lp_cpl_login_v.get()
     if cpl_on: lp_say('Logging in to Decibel and reading the CPL Entitlement list ...'); threading.Thread(target=lp_stage1, args=(path, upl_on), daemon=True).start()
     else: lp_say('Leave Uplift only: reading the file ...'); threading.Thread(target=lp_stage_uplift, args=(path,), daemon=True).start()
 
@@ -5449,3 +5506,5 @@ else:
 # build 2026-12-09 (Sourcing: third checkbox "Email" shows the Email settings - daily e-mail, sender account, Save / Check Gmail login / Send test / Send daily report now)
 # build 2026-12-09 (sign-in: tolerant compare + exact reason; Show passwords for the Admin; LP .ico written at start and used for every window / taskbar)
 # build 2026-12-10 (LP icon: real BMP .ico + WM_SETICON; sign-up + Admin approval + Active; shared users for every PC; Change password; dashboard Search Records; daily Leave Status Report e-mail)
+# build 2026-12-11 (CPL Balance: 'CPL login' box Self / Admin + 'Admin ID' button; CPL page logs in with the chosen ID, Leave Posting always with the User ID that signed in)
+# build 2026-12-11 (CPL Admin ID is kept in the shared user file: the Admin sets it once, every PC uses it; only the signed-in Admin can change it)
