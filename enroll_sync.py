@@ -1685,6 +1685,22 @@ def exit_app():
     STOP.set(); flush_events(); root.destroy()
 
 
+def sign_out():
+    """Back to the sign-in page: the screen is cleared of this user's data, another user (or the same one) signs in. The sync / e-mail keep running in the background."""
+    if LP_STATE.get('busy'): messagebox.showinfo('Sign out', 'A file is still being processed - please wait until it is finished, then sign out.', parent=root); return
+    if not messagebox.askyesno('Sign out', f'Sign out {SESSION.get("id", "")}?', parent=root): return
+    log(f'Signed out: {SESSION.get("id", "")}'); root.withdraw()
+    try:
+        lp_refresh(); sr_tree.delete(*sr_tree.get_children()); SR_ROWS.clear(); sr_cnt.set(''); sr_reset()             # the next user must not see this user's file, results or searches
+    except Exception: pass
+    SESSION.update(id='', name='', admin=False); PEND.update(n=0, popup=True); pend_lbl.pack_forget(); set_lock(True)
+    try: nb.select(tab_dash); TAB['cur'] = nb.select()
+    except Exception: pass
+    users_refresh()
+    if decibel_login_gate(): root.deiconify(); set_win_icon(root); users_refresh()
+    else: STOP.set(); flush_events(); root.destroy()                                                       # the sign-in page was closed without signing in: the program closes
+
+
 # ---- header: logo, title, status pill
 hd = tk.Frame(root, bg='white'); hd.pack(fill='x')
 if logo: tk.Label(hd, image=logo, bg='white').pack(side='left', padx=(18, 14), pady=4)
@@ -1695,6 +1711,7 @@ pill = tk.Label(hd, text='\u25cf  STOPPED', font=('Segoe UI', 10, 'bold'), fg=IN
 ttk.Button(hd, text='Exit', style='Primary.TButton', command=lambda: exit_app()).pack(side='right', padx=(0, 4))
 edit_btn = ttk.Button(hd, text='Unlock to edit', command=lambda: toggle_edit()); edit_btn.pack(side='right', padx=(0, 4))
 ttk.Button(hd, text='Change Password', command=lambda: change_pw_dialog(root, SESSION.get('id', ''))).pack(side='right', padx=(0, 4))
+ttk.Button(hd, text='Sign Out', command=lambda: sign_out()).pack(side='right', padx=(0, 4))
 pend_lbl = tk.Label(hd, text='', font=FB, fg='white', bg=ERROR_RED, padx=12, pady=5, cursor='hand2'); pend_lbl.bind('<Button-1>', lambda _e: open_users_panel())      # shown to the Admin while sign-up requests wait
 tk.Frame(root, bg=PRIMARY, height=4).pack(fill='x')
 
@@ -2237,8 +2254,8 @@ def session_watch():
                     more = n > PEND['n']; PEND['n'] = n; users_refresh()
                     if more: log(f'{n} sign-up request(s) waiting for the Admin')
                 if n: pend_lbl.config(text=f'\u25cf  {n} sign-up request(s)'); pend_lbl.pack(side='right', padx=(0, 10))
-                if n and PEND['popup']: PEND['popup'] = False; messagebox.showinfo('Leave Uploader', f'{n} sign-up request(s) are waiting for your approval.\nOpen the red "sign-up request" button on top (Sourcing > Login).', parent=root)
                 else: pend_lbl.pack_forget()
+                if n and PEND['popup']: PEND['popup'] = False; messagebox.showinfo('Leave Uploader', f'{n} sign-up request(s) are waiting for your approval.\nOpen the red "sign-up request" button on top (Sourcing > Login).', parent=root)
     except Exception as e: log(f'User check: {e}')
     root.after(30000, session_watch)
 
@@ -5565,3 +5582,4 @@ else:
 # build 2026-12-11 (CPL Balance: 'CPL login' box Self / Admin + 'Admin ID' button; CPL page logs in with the chosen ID, Leave Posting always with the User ID that signed in)
 # build 2026-12-11 (CPL Admin ID is kept in the shared user file: the Admin sets it once, every PC uses it; only the signed-in Admin can change it)
 # build 2026-12-12 (CPL remarks: OT Date, OT Hours, CPL Against Off Day / Extra Duty; 'CPL already availed against this OT' + second CPL on the same date only for an Off Day with 14:00+ hours; Download Rejection Report)
+# build 2026-12-12 (Sign Out button in the header: back to the sign-in page, the screen is cleared, another user can sign in)
