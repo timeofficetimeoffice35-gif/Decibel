@@ -3799,11 +3799,12 @@ def lp_grid(page):
     """The employee grid after GET -> (rows, actual-hours column) or None. Row = {emp, date, cb (name, value, ticked), cpl (name, value), hours, posted}."""
     m = re.search(r'<table\b[^>]*id="[^"]*gv_GetEmployees".*?</table>', page, re.S | re.I)
     if not m: return None
-    out, hcol = [], -1
+    out, hcol, ocol = [], -1, -1
     for tr in re.findall(r'<tr\b.*?</tr>', m.group(0), re.S | re.I):
         cells = re.findall(r'<t([dh])\b[^>]*>(.*?)</t\1>', tr, re.S | re.I)
         if any(k.lower() == 'h' for k, _ in cells):
-            hcol = next((i for i, (_k, c) in enumerate(cells) if re.match(r'^actual\s*hours$', _dc_plain(c), re.I)), -1); continue
+            hcol = next((i for i, (_k, c) in enumerate(cells) if re.match(r'^actual\s*hours$', _dc_plain(c), re.I)), -1)
+            ocol = next((i for i, (_k, c) in enumerate(cells) if re.match(r'^ot\s*hours$', _dc_plain(c), re.I)), -1); continue
         if len(cells) < 9: continue
         emp = _dc_plain(cells[1][1]); sp = re.search(r'<span\b[^>]*id="[^"]*gv_lbl_ATDate"[^>]*>(.*?)</span>', tr, re.S | re.I)
         dt = lp_date(_dc_plain(sp.group(1)) if sp else _dc_plain(cells[8][1]))
@@ -3817,7 +3818,7 @@ def lp_grid(page):
             if tag.group(1).lower() != 'input': continue
             if (a.get('type') or '').lower() == 'checkbox' and cb is None and a.get('name'): cb = (a['name'], a.get('value') or 'on', 'checked' in a)
             if a.get('id', '').endswith('gv_tb_CPLBalance') and a.get('name'): cpl = (a['name'], a.get('value', ''))
-        out.append({'emp': emp, 'date': dt, 'cb': cb, 'cpl': cpl, 'hours': _dc_plain(cells[hcol][1]) if 0 <= hcol < len(cells) else '', 'posted': posted})
+        out.append({'emp': emp, 'date': dt, 'cb': cb, 'cpl': cpl, 'hours': _dc_plain(cells[hcol][1]) if 0 <= hcol < len(cells) else '', 'ot': _dc_plain(cells[ocol][1]) if 0 <= ocol < len(cells) else '', 'posted': posted})
     return out
 
 
@@ -3914,10 +3915,12 @@ def lp_stage1(path, upl=True):
                 if not upl: continue                                                                 # CPL Balance only: other leave types are not touched
                 d = lp_date(r['leave']); items.append({'avc': [r['id'], lp_us(r['leave']), r['type'], r['ot']], 'cp': False, 'status': 'Other leave', 'show': [r['id'], fd(d, r['leave']), fd(d, r['leave']), '1'], 'src': r}); continue
             if not r['od']: rj(r, 'OT Date missing / invalid'); continue
-            k = lp_key(r['id'], r['od']); g = avail.get(k)
-            if g is None: rj(r, 'Already posted (shows Delete) - not selected' if k in posted else 'Overtime Not found'); continue
+            k = lp_key(r['id'], r['od']); g = avail.get(k); was = k in posted
+            if g is None: rj(r, 'CPL already availed against this OT' if was else 'Overtime Not found'); continue
+            ok_, why_ = lp_cpl_check(g, was)
+            if not ok_: rj(r, why_); continue
             if g.get('used'): rj(r, 'Duplicate row in the template (already selected)'); continue
-            g['used'] = True; days = (g['cpl'][1] or '1') if g['cpl'] else '1'
+            g['used'] = True; LP_CPLX[(norm(r['id']), r['od'])] = {'ot': g.get('ot', ''), 'act': g.get('hours', ''), 'off': lp_is_offday(g)}; days = (g['cpl'][1] or '1') if g['cpl'] else '1'
             m = re.match(r'^(\d{1,3}):(\d{2})', g['hours'])
             if g['cpl'] and m and int(m[1]) * 60 + int(m[2]) >= 360 and lp_num(g['cpl'][1], 99.0) < 1: over2[g['cpl'][0]] = '1'; fixed += 1; days = '1'       # 6:00+ hours but balance below 1 -> 1
             over2[g['cb'][0]] = g['cb'][1]
@@ -3952,11 +3955,42 @@ def lp_stage2(ctx):
 LP_REM = {}                                                                                      # (emp, date) -> the Remarks text that goes to LeaveUplift (for the progress report)
 
 
+LP_CPLX = {}                                                                                     # (emp, OT date) -> {'ot': OT hours text, 'act': actual hours text, 'off': True = Off Day} read from the CPL Entitlement grid
+
+
+def lp_mins(t):
+    m = re.match(r'^\s*(\d{1,3}):(\d{2})', str(t or ''))
+    return int(m[1]) * 60 + int(m[2]) if m else None
+
+
+def lp_is_offday(g):
+    """Off Day = the whole duty is overtime (OT Hours = Actual Hours, within an hour); Extra Duty = a normal shift plus extra hours (OT Hours are clearly less than Actual Hours)."""
+    a, o = lp_mins(g.get('hours')), lp_mins(g.get('ot'))
+    return a is not None and o is not None and a > 0 and a - o <= 60
+
+
+def lp_cpl_check(g, was_posted):
+    """(True, '') or (False, reason). A date that already has its CPL is refused; a second CPL on the same date only for an Off Day with at least 14:00 duty hours."""
+    if not was_posted: return True, ''
+    act = lp_mins(g.get('hours'))
+    if lp_is_offday(g) and act is not None and act >= 14 * 60: return True, ''
+    why = 'CPL already availed against this OT'
+    if lp_is_offday(g) and act is not None: why += f' (Off Day duty is {act // 60:02d}:{act % 60:02d} - a second CPL needs 14:00 hours)'
+    return False, why
+
+
+def lp_cpl_text(emp, od):
+    """CPL remarks: OT Date, OT Hours, CPL Against Off Day / Extra Duty."""
+    x = LP_CPLX.get((norm(emp), od))
+    if not x: return f'OT Date: {od:%d-%b-%Y}, CPL Against OT'
+    return f'OT Date: {od:%d-%b-%Y}, OT Hours: {x["ot"] or "-"}, CPL Against {"Off Day" if x["off"] else "Extra Duty"}'
+
+
 def lp_remark(avc):
     rem = str(avc[3] or '').strip() or 'Leave'
-    if lp_is_cp(avc[2]):                                                                         # CPL: the OT date goes into the remarks as plain TEXT
+    if lp_is_cp(avc[2]):                                                                         # CPL: OT Date, OT Hours and the kind of duty go into the remarks as plain TEXT
         od = lp_date(avc[3])
-        rem = f'CPL against OT {od.strftime("%d-%b-%Y")}' if od else rem
+        rem = lp_cpl_text(avc[0], od) if od else rem
     return rem
 
 
@@ -4277,7 +4311,7 @@ class LPData:
 
 class LPCard(tk.Frame):
     """One status card: title, three numbers, a status line and ONE button (Download Progress Report)."""
-    def __init__(self, parent, title, desc, color, labels, btn_text, command):
+    def __init__(self, parent, title, desc, color, labels, btn_text, command, btn2_text=None, command2=None):
         super().__init__(parent, bg=LINE)
         inner = tk.Frame(self, bg='white'); inner.pack(fill='both', expand=True, padx=1, pady=1)
         tk.Frame(inner, bg=color, width=5).pack(side='left', fill='y')
@@ -4290,11 +4324,15 @@ class LPCard(tk.Frame):
             v = tk.Label(tl, text='0', font=('Segoe UI', 22, 'bold'), fg=fg, bg='#f7f9fc'); v.pack(pady=(10, 0))
             tk.Label(tl, text=txt, font=('Segoe UI', 9), fg=MUTED, bg='#f7f9fc').pack(pady=(0, 10)); self.vals.append(v)
         self.state = tk.Label(body, text='Waiting for template', font=('Segoe UI', 10, 'bold'), fg=MUTED, bg='white', anchor='w', justify='left', wraplength=440); self.state.pack(fill='x', pady=(12, 0))
-        self.btn = ttk.Button(body, text=btn_text, style='Primary.TButton', command=command); self.btn.pack(anchor='e', pady=(12, 0)); self.btn.state(['disabled'])
+        bf = tk.Frame(body, bg='white'); bf.pack(anchor='e', pady=(12, 0))
+        self.btn2 = None
+        if btn2_text: self.btn2 = ttk.Button(bf, text=btn2_text, command=command2); self.btn2.pack(side='left', padx=(0, 8)); self.btn2.state(['disabled'])
+        self.btn = ttk.Button(bf, text=btn_text, style='Primary.TButton', command=command); self.btn.pack(side='left'); self.btn.state(['disabled'])
 
-    def show(self, nums, text, fg, can_download):
+    def show(self, nums, text, fg, can_download, can2=False):
         for lb, n in zip(self.vals, nums): lb.config(text=str(n))
         self.state.config(text=text, fg=fg); self.btn.state(['!disabled'] if can_download else ['disabled'])
+        if self.btn2 is not None: self.btn2.state(['!disabled'] if can2 else ['disabled'])
 
 
 lp_in = scroll_tab(tab_dash)
@@ -4440,7 +4478,7 @@ LP_CPL_ST = {'Selected': 'Processing', 'Saved': 'CPL Balance Open', 'Not confirm
 LP_LV_ST = {'Uplifted': 'Leave Posted', 'Posting ...': 'Processing', 'Awaiting verification': 'Processing'}
 
 
-LP_SHORT = (('already entered', 'Already Entered'), ('posting failed', 'Posting Failed'), ('save failed', 'Save Failed'), ('already posted', 'Already Posted'),
+LP_SHORT = (('already availed', 'CPL Already Availed'), ('already entered', 'Already Entered'), ('posting failed', 'Posting Failed'), ('save failed', 'Save Failed'), ('already posted', 'Already Posted'),
             ('no record in wh', 'No WH Record'), ('not applicable', 'Not Applicable'), ('duplicate', 'Duplicate'), ('ot date missing', 'OT Date Missing'),
             ('overtime not found', 'Overtime Not Found'), ('cpl balance not opened', 'CPL Balance Not Opened'), ('not confirmed', 'CPL Balance Open'),
             ('date is not readable', 'Invalid Date'), ('lb report:', 'LB Report Error'), ('not found in the lb report', 'Not in LB Report'),
@@ -4474,14 +4512,32 @@ def lp_leave_report():
         ld = lp_date(f[2]) if ok_f else None; ld_s = ld.strftime('%d-%b-%Y') if ld else v[1]
         if (norm(v[0]), ld_s) in have: continue
         od = lp_date(f[3]) if ok_f else None
-        out.append([v[0], ld_s, ld_s, 'Compensatory Leave', lp_short(v[4]), f'CPL against OT {od:%d-%b-%Y}' if od else '', '', ''])
+        out.append([v[0], ld_s, ld_s, 'Compensatory Leave', lp_short(v[4]), lp_cpl_text(v[0], od) if od else '', '', ''])
+    return out
+
+
+def lp_reject_report():
+    """ONLY the rejected rows of the provided file, from both steps (CPL Balance + Leave Posting): who, which leave, where it stopped and why (short + full reason)."""
+    rem = lambda v: LP_REM.get((norm(v[0]), lp_date(v[1])), '')
+    out, have = [], set()
+    for v in LP4.rows():                                                                           # [Emp ID, From, To, Leave Type, Workhour Remarks, Leave Balance, Reason]
+        cpl = 'cpl balance not opened' in str(v[6]).lower()
+        if cpl and str(v[3]) == 'Compensatory Leave': have.add((norm(v[0]), v[1]))
+        out.append([v[0], v[3], v[1], v[2], 'CPL Balance' if cpl else 'Leave Posting', lp_short(v[6]), v[6], rem(v), v[4], v[5]])
+    for v, f in zip(LP2.rows(), (x[2] for x in LP2.items.values())):                              # f = [Emp ID, Leave Type, Leave Date, OT Date, Reason]
+        ok_f = bool(f) and len(f) > 4
+        ld = lp_date(f[2]) if ok_f else None; ld_s = ld.strftime('%d-%b-%Y') if ld else v[1]
+        if (norm(v[0]), ld_s) in have: continue
+        od = lp_date(f[3]) if ok_f else None
+        out.append([v[0], 'Compensatory Leave', ld_s, ld_s, 'CPL Balance', lp_short(v[4]), v[4], lp_cpl_text(v[0], od) if od else (f[3] if ok_f else ''), '', ''])
     return out
 
 
 def lp_download_report(kind):
     if kind == 'cpl': head, rows, stub = ['Employee ID', 'From Date', 'To Date', 'Days', 'Status'], lp_cpl_report(), 'CPL_Balance_Progress_Report'
+    elif kind == 'reject': head, rows, stub = ['Emp ID', 'Leave Type', 'From Date', 'To Date', 'Rejected At', 'Rejection', 'Full Reason', 'Remarks', 'Workhour Remarks', 'Leave Balance'], lp_reject_report(), 'Leave_Posting_Rejection_Report'
     else: head, rows, stub = ['Emp ID', 'From Date', 'To Date', 'Leave Type', 'Status', 'Remarks', 'Workhour Remarks', 'Leave Balance'], lp_leave_report(), 'Leave_Posting_Progress_Report'
-    if not rows: messagebox.showinfo('Progress Report', 'No data yet - choose the template file first.', parent=root); return
+    if not rows: messagebox.showinfo('Progress Report', 'There are no rejected rows.' if kind == 'reject' else 'No data yet - choose the template file first.', parent=root); return
     path = filedialog.asksaveasfilename(parent=root, title='Save the progress report', defaultextension='.xlsx', initialfile=f'{stub}_{datetime.now():%Y%m%d_%H%M}.xlsx', filetypes=[('Excel', '*.xlsx')])
     if not path: return
     try: lp_write_table(path, head, rows)
@@ -4492,7 +4548,7 @@ def lp_download_report(kind):
 LPC1 = LPCard(lp_grid_f, 'CPL Balance', 'Status of the CPL rows of the uploaded template. The CPL data is in the progress report only.', GREEN,
               [('Uploaded', INK), ('CPL Balance Open', GREEN), ('Rejected', ERROR_RED)], 'Download CPL Balance Progress Report', lambda: lp_download_report('cpl'))
 LPC2 = LPCard(lp_grid_f, 'Leave Posting', 'Status of the leaves (other leaves + CPL leaves whose balance was opened). The leave data is in the progress report only.', PRIMARY,
-              [('Uploaded', INK), ('Posted', GREEN), ('Rejected', ERROR_RED)], 'Download Leave Posting Progress Report', lambda: lp_download_report('leave'))
+              [('Uploaded', INK), ('Posted', GREEN), ('Rejected', ERROR_RED)], 'Download Leave Posting Progress Report', lambda: lp_download_report('leave'), 'Download Rejection Report', lambda: lp_download_report('reject'))
 for _c, _col in ((LPC1, 0), (LPC2, 1)): _c.grid(row=0, column=_col, sticky='nsew', padx=6, pady=6)
 
 
@@ -4514,14 +4570,14 @@ def lp_update_cards():
     elif busy: txt, fg = 'Processing ...', PRIMARY
     elif not n_all: txt, fg = 'No leaves to post', MUTED
     else: txt, fg = f'{posted} leave(s) posted, {len(bad)} rejected' + (f', {manual} to check manually in Decibel' if manual else ''), GREEN if not bad else INK
-    LPC2.show((n_all, posted, len(bad)), txt, fg, bool(ok or bad))
+    LPC2.show((n_all, posted, len(bad)), txt, fg, bool(ok or bad), bool(bad or rej))
 
 
 def lp_refresh():
     """Refresh the dashboard page: all four boxes, the file name, the status line and the saved-files line go back to the start (not while a file is being processed)."""
     if LP_STATE['busy']: messagebox.showinfo('Leave Posting', 'A file is still being processed - please wait until it is finished, then refresh.', parent=root); return
     for b in (LP1, LP2, LP3, LP4): b.clear()
-    LP_REM.clear()
+    LP_REM.clear(); LP_CPLX.clear()
     LP_STATE.update(file='', ctx=None, jobs=[], out='', mode='', lv_total=0); lp_xl_btn.state(['disabled']); lp_out.config(text='', cursor=''); lp_file.config(text='No file chosen', fg=MUTED)
     lp_update_cards(); lp_say('Page refreshed. Step 1: Download Template, fill it, then Choose File.')
 
@@ -4534,7 +4590,7 @@ def lp_choose():
     cpl_on, upl_on = lp_cpl_v.get(), lp_upl_v.get()
     if not cpl_on and not upl_on: messagebox.showinfo('Leave Posting', 'Tick at least one of CPL Balance / Leave Posting.', parent=root); return
     for b in (LP1, LP2, LP3, LP4): b.clear()
-    LP_REM.clear()
+    LP_REM.clear(); LP_CPLX.clear()
     LP_STATE.update(busy=True, file=os.path.basename(path), ctx=None, jobs=[], lv_total=0); lp_xl_btn.state(['disabled']); lp_out.config(text='', cursor=''); lp_file.config(text=LP_STATE['file'], fg=INK); LP_STATE['mode'] = ('CPL Balance + Leave Uplift' if cpl_on and upl_on else 'CPL Balance' if cpl_on else 'Leave Uplift')
     LP_STATE['cpl_who'], LP_STATE['cpl_as'] = lp_cpl_who(), lp_cpl_login_v.get()
     if cpl_on: lp_say('Logging in to Decibel and reading the CPL Entitlement list ...'); threading.Thread(target=lp_stage1, args=(path, upl_on), daemon=True).start()
@@ -5508,3 +5564,4 @@ else:
 # build 2026-12-10 (LP icon: real BMP .ico + WM_SETICON; sign-up + Admin approval + Active; shared users for every PC; Change password; dashboard Search Records; daily Leave Status Report e-mail)
 # build 2026-12-11 (CPL Balance: 'CPL login' box Self / Admin + 'Admin ID' button; CPL page logs in with the chosen ID, Leave Posting always with the User ID that signed in)
 # build 2026-12-11 (CPL Admin ID is kept in the shared user file: the Admin sets it once, every PC uses it; only the signed-in Admin can change it)
+# build 2026-12-12 (CPL remarks: OT Date, OT Hours, CPL Against Off Day / Extra Duty; 'CPL already availed against this OT' + second CPL on the same date only for an Off Day with 14:00+ hours; Download Rejection Report)
