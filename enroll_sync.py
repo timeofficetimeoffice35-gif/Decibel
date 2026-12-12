@@ -117,15 +117,36 @@ def norm(s):
 SHARED_DEFAULT = ''                    # e.g. r'\\SERVER\Share\LeaveUploader'   (empty = the folder chosen on the sign-in page, else a folder on this PC only)
 
 
+def unc_path(path):
+    """'Y:\\folder' of a mapped network drive -> '\\\\server\\share\\folder', which works even when the drive letter is not connected. Any other path stays as it is."""
+    if os.name != 'nt' or not re.match(r'^[A-Za-z]:', path): return path
+    remote = ''
+    try:
+        import ctypes
+        buf, n = ctypes.create_unicode_buffer(1024), ctypes.c_ulong(1024)
+        if ctypes.windll.mpr.WNetGetConnectionW(path[:2], buf, ctypes.byref(n)) in (0, 1201): remote = buf.value      # 1201 = remembered drive, not connected now
+    except Exception: pass
+    if not remote:                                                                    # 'Run as administrator' does not see the drive letter: read the saved mapping
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, 'Network\\' + path[0].upper()) as k: remote = winreg.QueryValueEx(k, 'RemotePath')[0]
+        except Exception: pass
+    return remote.rstrip('\\') + (path[2:] or '\\') if remote.startswith('\\\\') else path
+
+
 def shared_dir():
     d = (cfg.get('shared_dir') or SHARED_DEFAULT or '').strip() or os.path.join(APP, 'Shared')
+    u = unc_path(d)
+    if u != d and os.path.isdir(u):                                                   # remember the full server path on this PC from now on
+        d = u
+        if cfg.get('shared_dir'): set_shared_dir(u)
     try: os.makedirs(d, exist_ok=True)
     except OSError: pass
     return d
 
 
 def set_shared_dir(d):
-    cfg['shared_dir'] = str(d).strip(); save_json(CFG_FILE, cfg)
+    cfg['shared_dir'] = unc_path(str(d).strip()); save_json(CFG_FILE, cfg)
 
 
 def shared_is_set(): return bool((cfg.get('shared_dir') or SHARED_DEFAULT or '').strip())
@@ -250,6 +271,8 @@ def _write_file(p, d):
 
 def users_read():
     p = _users_file()
+    if not os.path.isdir(os.path.dirname(p)):
+        raise OSError(f'the server folder {os.path.dirname(p)} is not reachable. Check the network, open this folder once in File Explorer, then sign in again.')
     if not os.path.exists(p):
         with _FLock(p):
             if not os.path.exists(p): _write_file(p, _migrate())
