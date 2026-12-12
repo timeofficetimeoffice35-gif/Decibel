@@ -1576,6 +1576,8 @@ def _verify_session(p):
 def ask_password(why='This action', login=False):
     """Everything except the Dashboard (other tabs, Unlock to edit, Save of changed settings, Stop, Exit) needs the PROTECTION password. Only the Admin sets it; users cannot change it."""
     if not LOGIN_REQUIRED or not SESSION.get('id'): return True
+    if EDIT['on'] and time.time() <= EDIT['until']:                                 # already unlocked with 'Unlock to edit': the password is not asked again
+        EDIT['until'] = time.time() + EDIT_SECS; return True
     try: is_set = bool(prot_info())
     except Exception: is_set = True
     if not is_set:
@@ -1620,7 +1622,7 @@ def reset_password(parent=None):
     _center(win, parent); win.grab_set(); first.focus_set(); root.wait_window(win)
 
 
-# ---- editing is locked: entries, tick boxes, add / remove machine are disabled until the password is entered (re-locks after Save or 3 minutes without use)
+# ---- editing is locked: entries, tick boxes, add / remove machine are disabled until the password is entered (one password unlocks everything; re-locks by the lock button, Sign Out or 3 minutes without use)
 EDIT, EDIT_SECS = {'on': False, 'until': 0.0}, 180
 LOCK_BTNS = ('+ Add machine', '\u2715', 'Browse')
 
@@ -1681,7 +1683,9 @@ def stop_sync():
 
 
 def exit_app():
+    unlocked = EDIT['on'] and time.time() <= EDIT['until']
     if not ask_password('Exit Leave Uploader - the sync and the daily e-mail stop'): return
+    if unlocked and not messagebox.askyesno('Exit', 'Exit Leave Uploader? The sync and the daily e-mail stop.', parent=root): return
     STOP.set(); flush_events(); root.destroy()
 
 
@@ -1833,7 +1837,6 @@ def save():
     retime = cfg.get('rep_min') != new['rep_min'] or (new['rep_auto'] and not cfg.get('rep_auto'))             # new interval / timer switched on -> the next run is counted from now
     cfg.update(new); save_json(CFG_FILE, cfg)
     if retime: REP_NEXT[0] = time.time() + new['rep_min'] * 60
-    if changed: set_lock(True)
     return True
 
 
@@ -4461,6 +4464,7 @@ def lp_cpl_who():
 def lp_admin_id_dialog():
     """Change the Admin Decibel User ID / Password that the 'Admin' option of CPL login uses (needs the protection password)."""
     if not SESSION.get('admin'): messagebox.showinfo('Admin ID', 'Only the Admin can change the Admin ID. It is saved in the shared folder, so every PC uses it.', parent=root); return
+    if not ask_password('Enter the password to open the Admin ID'): return
     a = dict(zip(('id', 'pw'), cpl_admin_get()))
     win = tk.Toplevel(root); win.title('Admin ID (CPL Balance)'); win.configure(bg='white'); win.resizable(False, False); win.transient(root)
     u_v, p_v, sh = tk.StringVar(value=a.get('id', '')), tk.StringVar(value=a.get('pw', '')), tk.BooleanVar(value=False)
