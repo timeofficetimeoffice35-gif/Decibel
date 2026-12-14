@@ -114,7 +114,7 @@ def norm(s):
 # ---------------------------------------------------------------- shared users + activity (ONE folder that every PC uses)
 # Users (sign-up, approval, Active, passwords as hashes) and the activity records live in the "shared data folder". When the exe runs on more than one PC, all of them point
 # to the same folder (a network share), so a user signs up ONCE and can sign in on every PC. Set SHARED_DEFAULT before building the exe and no PC needs any setup.
-SHARED_DEFAULT = ''                    # e.g. r'\\SERVER\Share\LeaveUploader'   (empty = the folder chosen on the sign-in page, else a folder on this PC only)
+SHARED_DEFAULT = r'\\STPL-BACKUP\HR-Time Office_Share Folder$'      # the server folder of this company (a folder saved on a PC / setup file only replaces it when it is the same server)
 
 
 def unc_path(path):
@@ -222,7 +222,7 @@ def setup_import():
         if d.get('server_id') and not pinned: cfg['server_id'] = str(d['server_id'])   # a new PC is tied to the Admin's server from the setup file
         set_shared_dir(path); log(f'Server folder set from the setup file: {path}')
         ok, msg = shared_test(path)
-        return 'This PC was set up from the Admin setup file.' + ('' if ok else ' The server folder is not reachable right now: ' + msg)
+        return 'This PC was set up from the Admin setup file.' + ('' if ok else ' The server folder is not reachable right now.')
     return ''
 
 
@@ -303,7 +303,7 @@ def _write_file(p, d):
 def users_read():
     p = _users_file()
     if not os.path.isdir(os.path.dirname(p)):
-        raise OSError(f'the server folder {os.path.dirname(p)} is not reachable. Check the network, open this folder once in File Explorer, then sign in again.')
+        raise OSError('the server folder is not reachable. Check the network, open the folder once in File Explorer, then sign in again.')
     if not os.path.exists(p):
         with _FLock(p):
             if not os.path.exists(p): _write_file(p, _migrate())
@@ -379,19 +379,40 @@ def users_change_pw(uid, old, new):
 
 
 # ---------------------------------------------------------------- server identity: this PC works ONLY with the server folder that the Admin registered
+SRV_LAST = {'code': ''}
+
+
+def _srv_note(code, detail):
+    """Why a sign-in was refused goes to server_check.log on this PC only - the sign-in screen never shows the folder name."""
+    if code != 'S0': SRV_LAST['code'] = code
+    try:
+        with open(os.path.join(APP, 'server_check.log'), 'a', encoding='utf-8') as f: f.write(f'{_now()}  {code}  {detail}  | folder: {shared_dir()}\n')
+    except Exception: pass
+
+
 def server_check():
     """-> (ok, message). The registered server folder must be reachable AND must be the same server this PC was registered with (id kept inside users.json).
-    If it cannot be reached, nothing else is used instead: no other folder, no sign-in."""
-    if cfg.get('server_id') and not os.path.exists(_users_file()):
-        return False, f'The registered server folder ({shared_dir()}) does not contain the user list. Sign-in is not possible until the registered folder is reachable again.'
+    If it cannot be reached, nothing else is used instead: no other folder, no sign-in. Messages never contain the folder name (see server_check.log)."""
+    pinned, p = cfg.get('server_id', ''), _users_file()
+    if pinned and not os.path.exists(p):
+        for _ in range(3):                                                           # a network share can answer late: ask again before deciding
+            time.sleep(0.7)
+            if os.path.exists(p): break
+        else:
+            if os.path.isdir(os.path.dirname(p)) and os.path.exists(p + '.bak'):
+                try: shutil.copyfile(p + '.bak', p); _srv_note('S0', 'users.json restored from users.json.bak')    # the user list was lost: the last backup copy comes back
+                except OSError: pass
+            if not os.path.exists(p):
+                if os.path.isdir(os.path.dirname(p)): _srv_note('S2', 'users.json not found'); return False, 'The user list was not found in the registered server folder. Please tell the Admin. [S2]'
+                _srv_note('S1', 'folder not reachable'); return False, 'The registered server folder is not reachable. Sign-in is not possible until it is reachable again. [S1]'
     try: d = users_read()
-    except Exception as e: return False, f'The registered server folder is not reachable ({e}). Sign-in is not possible until it is reachable again.'
+    except Exception as e: _srv_note('S1', str(e)); return False, 'The registered server folder is not reachable. Sign-in is not possible until it is reachable again. [S1]'
     try:
         sid = str((d.get('settings') or {}).get('server_id', '')) or users_update(lambda x: x.setdefault('settings', {}).setdefault('server_id', uuid.uuid4().hex))
-    except Exception as e: return False, f'The server folder could not be checked ({e}).'
-    pinned = cfg.get('server_id', '')
-    if pinned and pinned != sid: return False, 'This folder is not the server folder registered for this PC. Sign-in is not possible with another folder.'
+    except Exception as e: _srv_note('S4', str(e)); return False, 'The server folder could not be checked. Please try again, or tell the Admin. [S4]'
+    if pinned and pinned != sid: _srv_note('S3', 'other server id'); return False, 'This is not the server folder registered for this PC. Sign-in is not possible with another folder. [S3]'
     if not pinned: cfg['server_id'] = sid; save_json(CFG_FILE, cfg)
+    SRV_LAST['code'] = ''
     return True, ''
 
 
@@ -2313,8 +2334,9 @@ def create_setup_package():
         save_json(os.path.join(folder, 'LeaveUploader_Setup.lus'), {'type': 'LeaveUploaderSetup', 'server_folder': shared_dir(), 'server_id': cfg.get('server_id', ''), 'created_by': SESSION.get('id', ''), 'created_on': _now()})
         if getattr(sys, 'frozen', False):
             name = os.path.basename(sys.executable); shutil.copy2(sys.executable, os.path.join(folder, name))
-            bat = ('@echo off\r\nset "DEST=%LOCALAPPDATA%\\LeaveUploader"\r\nmkdir "%DEST%" 2>nul\r\ncopy /Y "%~dp0@EXE@" "%DEST%\\" >nul\r\ncopy /Y "%~dp0LeaveUploader_Setup.lus" "%DEST%\\" >nul\r\n'
-                   'powershell -NoProfile -ExecutionPolicy Bypass -Command "$s=(New-Object -ComObject WScript.Shell).CreateShortcut([Environment]::GetFolderPath(\'Desktop\')+\'\\Leave Uploader.lnk\'); $s.TargetPath=\'%DEST%\\@EXE@\'; $s.WorkingDirectory=\'%DEST%\'; $s.Save()"\r\n'
+            if LP_ICO and os.path.exists(LP_ICO): shutil.copy2(LP_ICO, os.path.join(folder, 'LeaveUploader.ico'))          # the logo of the desktop shortcut
+            bat = ('@echo off\r\nset "DEST=%LOCALAPPDATA%\\LeaveUploader"\r\nmkdir "%DEST%" 2>nul\r\ncopy /Y "%~dp0@EXE@" "%DEST%\\" >nul\r\ncopy /Y "%~dp0LeaveUploader_Setup.lus" "%DEST%\\" >nul\r\ncopy /Y "%~dp0LeaveUploader.ico" "%DEST%\\" >nul\r\n'
+                   'powershell -NoProfile -ExecutionPolicy Bypass -Command "$s=(New-Object -ComObject WScript.Shell).CreateShortcut([Environment]::GetFolderPath(\'Desktop\')+\'\\Leave Uploader.lnk\'); $s.TargetPath=\'%DEST%\\@EXE@\'; $s.WorkingDirectory=\'%DEST%\'; $s.IconLocation=\'%DEST%\\LeaveUploader.ico\'; $s.Save()"\r\n'
                    'start "" "%DEST%\\@EXE@"\r\n').replace('@EXE@', name)
             with open(os.path.join(folder, 'Install.bat'), 'w', newline='') as f: f.write(bat)
             how = 'On the other PC: open this folder and double-click Install.bat. It copies the program, puts a shortcut on the Desktop and opens it.\nThe folder can also be put on the server and opened from the other PC.'
@@ -5572,6 +5594,18 @@ def settings_apply_ui():
     if str(old_min) != str(cfg.get('rep_min')) or (cfg.get('rep_auto') and not old_auto): REP_NEXT[0] = time.time() + int(cfg.get('rep_min') or 60) * 60
 
 
+def fix_shortcut_icons():
+    """Desktop shortcuts that point to this exe get the LP logo (a shortcut made without an icon shows the plain exe icon). Runs hidden, in the background."""
+    import sys, subprocess
+    if os.name != 'nt' or not getattr(sys, 'frozen', False) or not LP_ICO: return
+    q_ = lambda t: str(t).replace("'", "''")
+    ps = (f"$exe=[IO.Path]::GetFullPath('{q_(sys.executable)}'); $ico='{q_(LP_ICO)},0'; $w=New-Object -ComObject WScript.Shell; "
+          "foreach($d in @([Environment]::GetFolderPath('Desktop'),[Environment]::GetFolderPath('CommonDesktopDirectory'))){ if($d -and (Test-Path $d)){ foreach($f in Get-ChildItem $d -Filter *.lnk){ "
+          "$s=$w.CreateShortcut($f.FullName); if($s.TargetPath -ieq $exe -and $s.IconLocation -ne $ico){ $s.IconLocation=$ico; try{$s.Save()}catch{} } } } }")
+    try: subprocess.Popen(['powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-Command', ps], creationflags=0x08000000)
+    except Exception as e: log(f'Shortcut icon: {e}')
+
+
 def settings_startup():
     """After sign-in: take over the shared settings (a new PC needs no set-up). The very first Admin sign-in publishes the settings of that PC."""
     try:
@@ -5659,7 +5693,7 @@ def change_pw_dialog(parent=None, uid0=''):
     _center(win, parent); win.grab_set(); (eo if uid0 else e0).focus_set(); root.wait_window(win)
 
 
-def server_folder_dialog(parent=None, skip_key=False):
+def server_folder_dialog(parent=None, skip_key=False, relink=False):
     """Admin only (needs the reset key): sets the server folder on this PC - used for the very first set-up, or when the server is not reachable."""
     if not skip_key:
         key = simpledialog.askstring('Admin setup', 'Enter the reset key (or the Admin password of this PC)', show='*', parent=parent)
@@ -5672,7 +5706,9 @@ def server_folder_dialog(parent=None, skip_key=False):
     e = ttk.Entry(win, textvariable=v, width=48, font=('Segoe UI', 10)); e.pack(padx=22, pady=(0, 6))
 
     def go(_e=None):
+        old_pin = cfg.pop('server_id', None) if relink else None                      # relink: the registered folder has no user list any more -> register the folder again
         ok, msg = shared_apply(v.get())
+        if not ok and old_pin: cfg['server_id'] = old_pin; save_json(CFG_FILE, cfg)
         if ok: res['ok'] = True; win.destroy(); messagebox.showinfo('Server folder', msg, parent=parent)
         else: messagebox.showerror('Server folder', msg, parent=win)
 
@@ -5764,7 +5800,7 @@ def decibel_login_gate():
     ttk.Button(lk, text='Sign up (new user)', command=lambda: None if need_dir() else signup_dialog(win)).pack(side='left')
     ttk.Button(lk, text='Change password', command=lambda: None if need_dir() else change_pw_dialog(win, uid_norm(uid.get()) if uid_ok(uid_norm(uid.get())) else '')).pack(side='left', padx=8)
     tk.Label(win, text='New here? Press Sign up. The Admin approves your request, then you can sign in on any PC.', font=('Segoe UI', 9), fg=MUTED, bg=BG).pack(pady=(14, 0))
-    if not shared_is_set(): ttk.Button(win, text='Admin setup', command=lambda: (server_folder_dialog(win), err.set('') if shared_is_set() else None)).pack(pady=(14, 0))     # only while the PC is not connected; needs the reset key
+    if not shared_is_set() or SRV_LAST['code'] == 'S2': ttk.Button(win, text='Admin setup', command=lambda: (server_folder_dialog(win, relink=SRV_LAST['code'] == 'S2'), err.set(''))).pack(pady=(14, 0))     # only while the PC is not connected; needs the reset key
     win.bind('<Return>', go); win.bind('<Escape>', lambda _e: win.destroy()); win.protocol('WM_DELETE_WINDOW', win.destroy)
     win.lift(); win.attributes('-topmost', True); win.after(300, lambda: win.attributes('-topmost', False)); win.after(100, lambda: set_win_icon(win)); win.grab_set(); e1.focus_force()
     root.wait_window(win)
@@ -5774,7 +5810,7 @@ def decibel_login_gate():
 root.protocol('WM_DELETE_WINDOW', lambda: (root.iconify(), log('The window cannot be closed - it was minimized. To exit use the Exit button (password).')))
 if decibel_login_gate():
     root.deiconify(); set_lock(True); set_win_icon(root); root.after(600, lambda: set_win_icon(root)); users_refresh(); root.after(1500, session_watch)
-    settings_startup()
+    settings_startup(); fix_shortcut_icons()
     for _fn in (status_loop, mail_loop, reports_loop, settings_watch): threading.Thread(target=_fn, daemon=True).start()
     load_cached_list()
     poll(); root.mainloop()
