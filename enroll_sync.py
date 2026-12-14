@@ -5,7 +5,7 @@
  * Daily punch logs + report files are e-mailed automatically (Email tab).
  * Protected: the exe needs the password to open, and every entry / edit / Stop / Restore / Exit needs it too. The reset key (built into the exe, see PW_HASH) is needed to change the password and works on any PC / network.
 Needs the ZKTeco SDK registered on this PC (zkemkeeper.dll) and a 32-bit build of this exe."""
-import csv, hashlib, hmac, http.cookiejar, io, json, os, queue, re, shutil, smtplib, socket, sqlite3, ssl, tempfile, threading, time, urllib.parse, urllib.request
+import csv, hashlib, hmac, http.cookiejar, io, json, os, queue, re, shutil, smtplib, socket, sqlite3, ssl, tempfile, threading, time, urllib.parse, urllib.request, uuid
 from datetime import date, datetime, timedelta, time as dtime
 from email.message import EmailMessage
 import html as htmllib
@@ -165,14 +165,40 @@ def shared_test(path):
     return True, ''
 
 
+def folder_server_id(path):
+    """Identity of the server folder (kept inside its users.json). '' = folder has no identity yet, None = cannot be read."""
+    try: return str(((_read_file(os.path.join(path, 'users.json')).get('settings')) or {}).get('server_id', ''))
+    except Exception: return None
+
+
 def shared_apply(path):
-    """Test the folder, remember it on this PC, open (or create) the user list in it -> (ok, message)."""
+    """Test the folder, remember it on this PC, open (or create) the user list in it -> (ok, message).
+    Once this PC is registered with a server, only that server's folder (or the same data moved to a new place) is accepted - never another folder."""
+    path = str(path or '').strip().strip('"').strip("'")
     ok, msg = shared_test(path)
     if not ok: return False, msg
-    set_shared_dir(str(path).strip().strip('"').strip("'"))
-    try: n = len(users_read()['users'])
+    pinned, old = cfg.get('server_id', ''), (shared_dir() if shared_is_set() else '')
+    same = bool(old) and os.path.normcase(os.path.normpath(unc_path(path))) == os.path.normcase(os.path.normpath(old))
+    moving = bool(pinned) and not same
+    if moving:
+        newu = os.path.join(path, 'users.json')
+        if not os.path.exists(newu):                                                  # the Admin moves the server: the data of the registered folder is copied first
+            try:
+                for fn in ('users.json', 'users.json.bak', 'activity.jsonl', 'mail_state.json'):
+                    if os.path.exists(os.path.join(old, fn)): shutil.copy2(os.path.join(old, fn), os.path.join(path, fn))
+            except Exception as e: return False, f'The data of the registered server folder could not be copied to this folder: {e}'
+        if folder_server_id(path) != pinned:
+            return False, 'This is not the registered server folder. This PC can only work with the server folder that the Admin registered (or a copy of that same folder).'
+        try: users_update(lambda d: d.setdefault('settings', {}).__setitem__('moved_to', {'path': unc_path(path), 'by': SESSION.get('id', ''), 'on': _now()}))   # every other PC follows by itself
+        except Exception: pass
+    set_shared_dir(path)
+    try:
+        if moving: users_update(lambda d: d.setdefault('settings', {}).pop('moved_to', None))
+        n = len(users_read()['users'])
     except Exception as e: return False, f'The folder works but the user list could not be opened: {e}'
-    return True, f'Connected to the server folder. {n} user(s) found.'
+    ok, msg = server_check()
+    if not ok: return False, msg
+    return True, f'Connected to the server folder. {n} user(s) found.' + (' Every other PC follows to the new folder automatically.' if moving else '')
 
 
 def app_dir():
@@ -189,6 +215,11 @@ def setup_import():
         if not isinstance(d, dict) or d.get('type') != 'LeaveUploaderSetup' or not str(d.get('server_folder', '')).strip(): continue
         path = str(d['server_folder']).strip()
         if shared_is_set() and os.path.normcase(os.path.normpath(shared_dir())) == os.path.normcase(os.path.normpath(path)): return ''
+        pinned = cfg.get('server_id', '')
+        if pinned and folder_server_id(path) != pinned:                              # this PC is registered with ONE server: a setup file of another (or unreachable) folder is ignored
+            log(f'Setup file ignored (not the registered server folder): {path}')
+            return 'A setup file for a different server folder was ignored. This PC stays connected to the registered server folder only.'
+        if d.get('server_id') and not pinned: cfg['server_id'] = str(d['server_id'])   # a new PC is tied to the Admin's server from the setup file
         set_shared_dir(path); log(f'Server folder set from the setup file: {path}')
         ok, msg = shared_test(path)
         return 'This PC was set up from the Admin setup file.' + ('' if ok else ' The server folder is not reachable right now: ' + msg)
@@ -250,7 +281,7 @@ def _migrate():
     if a.get('id') and a.get('pw'): users[ukey(a['id'])] = _new_user(uid_norm(a['id']), uid_norm(a['id']), a['pw'], 'admin', 'approved', True)
     for u in cfg.get('dc_users') or []:
         if u.get('id') and u.get('pw') and ukey(u['id']) not in users: users[ukey(u['id'])] = _new_user(uid_norm(u['id']), uid_norm(u['id']), u['pw'], 'user', 'approved', u.get('active', True))
-    return {'users': users}
+    return {'users': users, 'settings': {'server_id': uuid.uuid4().hex}}
 
 
 def _read_file(p):
@@ -345,6 +376,100 @@ def users_change_pw(uid, old, new):
         if not _pw_ok(u, old): return False, 'The old password is wrong.'
         salt = os.urandom(16); u['salt'], u['hash'] = salt.hex(), _hash(nz(new), salt); return True, 'Your password was changed.'
     return users_update(fn)
+
+
+# ---------------------------------------------------------------- server identity: this PC works ONLY with the server folder that the Admin registered
+def server_check():
+    """-> (ok, message). The registered server folder must be reachable AND must be the same server this PC was registered with (id kept inside users.json).
+    If it cannot be reached, nothing else is used instead: no other folder, no sign-in."""
+    if cfg.get('server_id') and not os.path.exists(_users_file()):
+        return False, f'The registered server folder ({shared_dir()}) does not contain the user list. Sign-in is not possible until the registered folder is reachable again.'
+    try: d = users_read()
+    except Exception as e: return False, f'The registered server folder is not reachable ({e}). Sign-in is not possible until it is reachable again.'
+    try:
+        sid = str((d.get('settings') or {}).get('server_id', '')) or users_update(lambda x: x.setdefault('settings', {}).setdefault('server_id', uuid.uuid4().hex))
+    except Exception as e: return False, f'The server folder could not be checked ({e}).'
+    pinned = cfg.get('server_id', '')
+    if pinned and pinned != sid: return False, 'This folder is not the server folder registered for this PC. Sign-in is not possible with another folder.'
+    if not pinned: cfg['server_id'] = sid; save_json(CFG_FILE, cfg)
+    return True, ''
+
+
+def server_follow_move():
+    """The Admin moved the server folder -> this PC switches to the new place by itself (only if it is the same server). True when it switched."""
+    try: m = (users_read().get('settings') or {}).get('moved_to') or {}
+    except Exception: return False
+    path = str(m.get('path', '')).strip()
+    if not path or os.path.normcase(os.path.normpath(path)) == os.path.normcase(os.path.normpath(shared_dir())): return False
+    if not cfg.get('server_id') or folder_server_id(path) != cfg.get('server_id'): return False
+    set_shared_dir(path); log(f'Server folder changed by the Admin - now: {path}'); return True
+
+
+def server_follow_all():
+    n = 0
+    while n < 5 and server_follow_move(): n += 1
+    return n
+
+
+# ---------------------------------------------------------------- shared settings: every setting the Admin / a user saves is kept in the server folder and taken over by every PC
+SHARED_KEYS = ('port', 'comm_key', 'interval', 'machines', 'list_url', 'login_url', 'wh_url', 'lb_url', 'list_min', 'rep_min', 'rep_auto', 'del_leavers', 'dash_box', 'dash_sec', 'dash_days', 'dash_auto',
+               'mail_on', 'mail_to', 'mail_server', 'mail_port', 'mail_user', 'mail_pass', 'mail_time',
+               'lu_auto', 'lu_cpl_type', 'lu_date_fmt', 'lu_type_map', 'lu_mark_read', 'lu_chunk', 'ru_auto', 'ru_mark_read', 'reply_text', 'lp_workers', 'lp_check')
+SECRET_KEYS = ('mail_pass',)                                                      # kept scrambled (not readable at a glance) in the server folder
+# NOT shared (belong to one PC / one person): server folder + server id, backup / report folders of this PC, the signed-in Decibel ID + password, mail_last / mail_log_id (this PC's own punch mails)
+SETTINGS_UI = {'dirty': False}
+
+
+def _sv(k, v): return _cpl_x(str(v), True) if k in SECRET_KEYS and v else v
+
+
+def _sd(k, v):
+    try: return _cpl_x(v, False) if k in SECRET_KEYS and v else v
+    except Exception: return ''
+
+
+def settings_publish(force=False):
+    """Write this PC's shared settings into the server folder (revision + 1). Every other PC takes them over within about 20 seconds. Raises if the server is not reachable."""
+    vals = {k: _sv(k, cfg[k]) for k in SHARED_KEYS if k in cfg}
+    def fn(d):
+        st = d.setdefault('settings', {}); cur = st.get('app') or {}
+        if not force and cur.get('values') == vals: return int(cur.get('rev', 0))
+        st['app'] = {'rev': int(cur.get('rev', 0)) + 1, 'values': vals, 'by': SESSION.get('id', ''), 'on': _now(), 'pc': socket.gethostname()}
+        return st['app']['rev']
+    rev = users_update(fn); cfg['settings_rev'] = rev; save_json(CFG_FILE, cfg); return rev
+
+
+def settings_pull():
+    """Take over newer shared settings from the server folder -> True when cfg changed (the screen is refreshed by the main loop)."""
+    app = (users_read().get('settings') or {}).get('app')
+    if not app or int(app.get('rev', 0)) == int(cfg.get('settings_rev', 0)): return False
+    old = {k: json.dumps(cfg.get(k), sort_keys=True, default=str) for k in SHARED_KEYS}
+    for k, v in (app.get('values') or {}).items():
+        if k in SHARED_KEYS: cfg[k] = _sd(k, v)
+    cfg['settings_rev'] = int(app.get('rev', 0)); save_json(CFG_FILE, cfg)
+    ch = [k for k in SHARED_KEYS if json.dumps(cfg.get(k), sort_keys=True, default=str) != old[k]]
+    if ch: log('Settings updated from the server folder (' + ', '.join(ch[:6]) + (' ...' if len(ch) > 6 else '') + ')')
+    return bool(ch)
+
+
+def settings_push_bg():
+    """Publish in the background (used by the check boxes that save at once)."""
+    def work():
+        try:
+            if SESSION.get('id'): settings_publish()
+        except Exception as e: log(f'Settings could not be saved to the server folder: {e}')
+    threading.Thread(target=work, daemon=True).start()
+
+
+def settings_watch():
+    """Every 20 s: a change made on another PC (settings, passwords, server folder) is taken over here, nobody has to set anything again."""
+    while True:
+        time.sleep(20)
+        try:
+            if not SESSION.get('id'): continue
+            server_follow_all()
+            if settings_pull(): SETTINGS_UI['dirty'] = True
+        except Exception as e: log(f'Settings check: {e}')
 
 
 # ---------------------------------------------------------------- punch log database (SQLite, one file)
@@ -1860,6 +1985,9 @@ def save():
     retime = cfg.get('rep_min') != new['rep_min'] or (new['rep_auto'] and not cfg.get('rep_auto'))             # new interval / timer switched on -> the next run is counted from now
     cfg.update(new); save_json(CFG_FILE, cfg)
     if retime: REP_NEXT[0] = time.time() + new['rep_min'] * 60
+    if changed and SESSION.get('id'):                                                      # every PC takes the new settings from the server folder
+        try: settings_publish(); log('Settings saved to the server folder - every PC takes them over automatically.')
+        except Exception as e: messagebox.showwarning('Settings', f'The settings are saved on this PC only - the server folder could not be reached:\n{e}', parent=root)
     return True
 
 
@@ -2155,6 +2283,7 @@ def choose_shared_dir(parent=None):
 
 
 def ui_dir_apply():
+    if not SESSION.get('admin'): messagebox.showinfo('Server folder', 'Only the Admin can change the server folder.', parent=root); us_dir_v.set(shared_dir()); return
     ok, msg = shared_apply(us_dir_v.get())
     if ok: log(f'Server folder: {shared_dir()}'); users_refresh(); messagebox.showinfo('Server folder', msg, parent=root)
     else: messagebox.showerror('Server folder', msg, parent=root)
@@ -2176,11 +2305,12 @@ def create_setup_package():
     """The Admin makes the files for another PC: a setup file with the server folder (+ the exe and Install.bat when this is the exe)."""
     import sys
     if not shared_is_set(): messagebox.showinfo('Setup for another PC', 'Save the server folder first (Save & connect).', parent=root); return
+    server_check()                                                                    # makes sure the server id exists, so the other PC is tied to this server too
     out = filedialog.askdirectory(parent=root, title='Folder where the setup for the other PC is created (a server folder is fine)')
     if not out: return
     try:
         folder = os.path.join(out, 'LeaveUploader_Setup'); os.makedirs(folder, exist_ok=True)
-        save_json(os.path.join(folder, 'LeaveUploader_Setup.lus'), {'type': 'LeaveUploaderSetup', 'server_folder': shared_dir(), 'created_by': SESSION.get('id', ''), 'created_on': _now()})
+        save_json(os.path.join(folder, 'LeaveUploader_Setup.lus'), {'type': 'LeaveUploaderSetup', 'server_folder': shared_dir(), 'server_id': cfg.get('server_id', ''), 'created_by': SESSION.get('id', ''), 'created_on': _now()})
         if getattr(sys, 'frozen', False):
             name = os.path.basename(sys.executable); shutil.copy2(sys.executable, os.path.join(folder, name))
             bat = ('@echo off\r\nset "DEST=%LOCALAPPDATA%\\LeaveUploader"\r\nmkdir "%DEST%" 2>nul\r\ncopy /Y "%~dp0@EXE@" "%DEST%\\" >nul\r\ncopy /Y "%~dp0LeaveUploader_Setup.lus" "%DEST%\\" >nul\r\n'
@@ -3378,7 +3508,7 @@ lu_auto_v = tk.BooleanVar(value=bool(cfg.get('lu_auto')))
 
 
 def lu_auto_changed():
-    cfg['lu_auto'] = lu_auto_v.get(); save_json(CFG_FILE, cfg)
+    cfg['lu_auto'] = lu_auto_v.get(); save_json(CFG_FILE, cfg); settings_push_bg()
     log('LeaveUplift auto-post is ' + ('ON: new Leave / CPL mails with a clean Excel are posted without asking' if cfg['lu_auto'] else 'OFF: every post is shown first and needs a click on Yes'))
 
 
@@ -4948,7 +5078,8 @@ def lsr_send(auto=False):
     cnt = {c: sum(1 for r in rows if r[2] == c) for c in ACT_CATS}
     body = f'Leave Status Report  {d1:%d-%b-%Y} ~ {d2:%d-%b-%Y}\n\nTotal records: {len(rows)}\n' + ''.join(f'  {c}: {n}\n' for c, n in cnt.items())
     body += '\nThe complete record file is attached (every user, every record of the period).\n' + ('' if rows else 'There are no records in this period yet.\n')
-    send_mail(f'Leave Status Report ({d1:%d-%b-%Y} ~ {d2:%d-%b-%Y})', body, [(name, open(fp, 'rb').read())])
+    ra, rt = report_attach(); body += rt                                              # + the last available Work Hour and Leave Balance report
+    send_mail(f'Leave Status Report ({d1:%d-%b-%Y} ~ {d2:%d-%b-%Y})', body, [(name, open(fp, 'rb').read())] + ra)
     return len(rows)
 
 
@@ -4979,8 +5110,35 @@ for text, var, wd, show in (('SMTP server', mail_server, 28, ''), ('Port', mail_
     rr = tk.Frame(e2, bg='white'); rr.pack(fill='x', pady=2); lbl(rr, text, width=24, anchor='w').pack(side='left'); en = ttk.Entry(rr, textvariable=var, width=wd, show=show); en.pack(side='left')
     if text == 'Password': mail_pw = en; ttk.Checkbutton(rr, text='Show', style='Card.TCheckbutton', command=lambda: mail_pw.config(show='' if mail_pw.cget('show') else '*')).pack(side='left', padx=12)
 note(e2, 'Gmail: server smtp.gmail.com, port 587, and use an "App password" (Google account > Security > 2-Step Verification > App passwords) - not the normal password. '
-         'Outlook / Office 365: smtp.office365.com, port 587. The password is stored on this PC only.').pack(anchor='w', pady=(6, 0))
+         'Outlook / Office 365: smtp.office365.com, port 587. The sender account is saved in the server folder, so every PC uses the same one (set it once).').pack(anchor='w', pady=(6, 0))
 MAIL = {'status': 'Not sent yet', 'tried': 0.0}
+
+
+def latest_reports():
+    """The newest Work Hour (WH) and Leave Balance (LB) report that exist in the reports folder, whatever day they were downloaded -> [(label, file name, path, downloaded at)]."""
+    out = []
+    try: d = rep_folder(); names = os.listdir(d)
+    except OSError: return out
+    for label, pref in (('Work Hour report', 'WH Report.'), ('Leave Balance report', 'LB Report.')):
+        c = [os.path.join(d, n) for n in names if n.startswith(pref) and not n.endswith('.tmp')]
+        if c:
+            f = max(c, key=os.path.getmtime); out.append((label, os.path.basename(f), f, datetime.fromtimestamp(os.path.getmtime(f))))
+        else: out.append((label, '', '', None))
+    return out
+
+
+def report_attach():
+    """-> (attachments, text for the mail body): the last available Work Hour + Leave Balance report, with the time they were downloaded."""
+    atts, txt = [], '\nLast available reports (attached):\n'
+    for label, fn, fp, at in latest_reports():
+        if not fp: txt += f'  {label}: not available yet\n'; continue
+        try:
+            if os.path.getsize(fp) <= 20 * 1024 * 1024:
+                with open(fp, 'rb') as f: atts.append((fn, f.read()))
+                txt += f'  {label}: {fn}  (downloaded {at:%d %b %Y %H:%M})\n'
+            else: txt += f'  {label}: {fn} is too big to attach ({fp})\n'
+        except OSError as e: txt += f'  {label}: could not be read ({e})\n'
+    return atts, txt
 
 
 def daily_mail():
@@ -4993,12 +5151,7 @@ def daily_mail():
         if os.path.getsize(pp) <= 20 * 1024 * 1024: atts.append((os.path.basename(pp), open(pp, 'rb').read()))
         else: body += f'The punch log file is too big to attach: {pp}\n'
     else: body += '\nNo new punch logs since the last e-mail.\n'
-    try:
-        for fn in sorted(os.listdir(rep_folder())):                                   # WH / LB files downloaded today
-            fp = os.path.join(rep_folder(), fn)
-            if fn.startswith(('WH Report.', 'LB Report.')) and not fn.endswith('.tmp') and date.fromtimestamp(os.path.getmtime(fp)) == day:
-                if os.path.getsize(fp) <= 20 * 1024 * 1024: atts.append((fn, open(fp, 'rb').read()))
-    except OSError: pass
+    ra, rt = report_attach(); atts += ra; body += rt                                  # the last available Work Hour + Leave Balance report (any day), always
     send_mail(f'Enroll Sync daily report {day:%d %b %Y}', body, atts)
     if pr: cfg['mail_log_id'] = max(r[0] for r in pr); save_json(CFG_FILE, cfg)      # only after the e-mail really went out
     return len(pr)
@@ -5258,7 +5411,7 @@ ru_auto_v = tk.BooleanVar(value=bool(cfg.get('ru_auto')))
 
 
 def ru_auto_changed():
-    cfg['ru_auto'] = ru_auto_v.get(); save_json(CFG_FILE, cfg)
+    cfg['ru_auto'] = ru_auto_v.get(); save_json(CFG_FILE, cfg); settings_push_bg()
     log('Roster auto-upload is ' + ('ON: new roster mails with an Excel are uploaded without asking' if cfg['ru_auto'] else 'OFF: every upload is shown first and needs a click on Yes'))
 
 
@@ -5406,9 +5559,35 @@ def rp_poll():
 tick = [0]
 
 
+def settings_apply_ui():
+    """Shows the settings that came from the server folder (cfg is already updated). Not while someone is typing in an unlocked form."""
+    old_min, old_auto = rep_min.get(), rep_auto.get()
+    for var, k in ((interval, 'interval'), (comm, 'comm_key'), (list_url, 'list_url'), (wh_url, 'wh_url'), (lb_url, 'lb_url'), (rep_min, 'rep_min'), (dash_box, 'dash_box'), (dash_sec, 'dash_sec'), (dash_days, 'dash_days'),
+                   (mail_to, 'mail_to'), (mail_server, 'mail_server'), (mail_port, 'mail_port'), (mail_user, 'mail_user'), (mail_pass, 'mail_pass'), (mail_time, 'mail_time')):
+        if k in cfg: var.set(str(cfg[k]))
+    rep_auto.set(bool(cfg.get('rep_auto'))); mail_on.set(bool(cfg.get('mail_on'))); lu_auto_v.set(bool(cfg.get('lu_auto'))); ru_auto_v.set(bool(cfg.get('ru_auto')))
+    for r in list(mrows): remove_row(r)
+    for m in cfg.get('machines') or []: add_row(m)
+    apply_lock()
+    if str(old_min) != str(cfg.get('rep_min')) or (cfg.get('rep_auto') and not old_auto): REP_NEXT[0] = time.time() + int(cfg.get('rep_min') or 60) * 60
+
+
+def settings_startup():
+    """After sign-in: take over the shared settings (a new PC needs no set-up). The very first Admin sign-in publishes the settings of that PC."""
+    try:
+        server_follow_all()
+        if settings_pull(): settings_apply_ui()
+        elif SESSION.get('admin') and not (users_read().get('settings') or {}).get('app'): settings_publish(); log('Settings of this PC saved to the server folder - every PC will use them.')
+    except Exception as e: log(f'Settings: {e}')
+
+
 def poll():
     while not q.empty(): box.insert('end', q.get() + '\n'); box.see('end')
     if EDIT['on'] and time.time() > EDIT['until']: set_lock(True)
+    if SETTINGS_UI['dirty'] and not EDIT['on']:
+        SETTINGS_UI['dirty'] = False
+        try: settings_apply_ui()
+        except Exception as e: log(f'Settings refresh: {e}')
     tick[0] += 1
     WATCH[:] = [r['ip'].get().strip() for r in mrows]
     for r in mrows:
@@ -5512,8 +5691,9 @@ def decibel_login_gate():
     problem = setup_import()
     if not shared_is_set(): problem = 'This PC is not set up yet. Ask the Admin for the setup (Install.bat / LeaveUploader_Setup.lus) and run it.'
     else:
-        try: users_read()
-        except Exception as e: problem = (problem + ' ' if problem else '') + f'The server could not be reached ({e}). Check the network and try again.'
+        server_follow_all()                                                       # the Admin moved the server folder -> follow it
+        _ok, _m = server_check()
+        if not _ok: problem = (problem + ' ' if problem else '') + _m
     win = tk.Toplevel(root); win.title('Leave Uploader - Sign in'); win.configure(bg=BG); win.resizable(False, False)
     try: win.iconphoto(True, *(_lp_icons or [logo]))
     except Exception: pass
@@ -5550,6 +5730,8 @@ def decibel_login_gate():
                 err.set('')
             else: err.set('This PC is not set up yet. Ask the Admin for the setup.'); return
         if not u or not p: err.set('Enter the User ID and the Password'); return
+        _ok, _m = server_check()                                                 # the registered server folder must be reachable - no other folder, no sign-in without it
+        if not _ok: err.set(_m); return
         d = users_read(); rec = d['users'].get(ukey(u))
         if rec is None: err.set(f'The User ID \"{u}\" is not registered. Press \"Sign up\" - the Admin has to approve it.'); return
         is_adm = rec.get('role') == 'admin'; ok = _pw_ok(rec, p)
@@ -5576,11 +5758,13 @@ def decibel_login_gate():
 
     def need_dir():
         if not shared_is_set(): err.set('This PC is not set up yet. Ask the Admin for the setup (Install.bat / LeaveUploader_Setup.lus).'); return True
+        _ok, _m = server_check()
+        if not _ok: err.set(_m); return True
         return False
     ttk.Button(lk, text='Sign up (new user)', command=lambda: None if need_dir() else signup_dialog(win)).pack(side='left')
     ttk.Button(lk, text='Change password', command=lambda: None if need_dir() else change_pw_dialog(win, uid_norm(uid.get()) if uid_ok(uid_norm(uid.get())) else '')).pack(side='left', padx=8)
     tk.Label(win, text='New here? Press Sign up. The Admin approves your request, then you can sign in on any PC.', font=('Segoe UI', 9), fg=MUTED, bg=BG).pack(pady=(14, 0))
-    if problem: ttk.Button(win, text='Admin setup', command=lambda: (server_folder_dialog(win), err.set('') if shared_is_set() else None)).pack(pady=(14, 0))     # only while the PC is not connected; needs the reset key
+    if not shared_is_set(): ttk.Button(win, text='Admin setup', command=lambda: (server_folder_dialog(win), err.set('') if shared_is_set() else None)).pack(pady=(14, 0))     # only while the PC is not connected; needs the reset key
     win.bind('<Return>', go); win.bind('<Escape>', lambda _e: win.destroy()); win.protocol('WM_DELETE_WINDOW', win.destroy)
     win.lift(); win.attributes('-topmost', True); win.after(300, lambda: win.attributes('-topmost', False)); win.after(100, lambda: set_win_icon(win)); win.grab_set(); e1.focus_force()
     root.wait_window(win)
@@ -5590,7 +5774,8 @@ def decibel_login_gate():
 root.protocol('WM_DELETE_WINDOW', lambda: (root.iconify(), log('The window cannot be closed - it was minimized. To exit use the Exit button (password).')))
 if decibel_login_gate():
     root.deiconify(); set_lock(True); set_win_icon(root); root.after(600, lambda: set_win_icon(root)); users_refresh(); root.after(1500, session_watch)
-    for _fn in (status_loop, mail_loop, reports_loop): threading.Thread(target=_fn, daemon=True).start()
+    settings_startup()
+    for _fn in (status_loop, mail_loop, reports_loop, settings_watch): threading.Thread(target=_fn, daemon=True).start()
     load_cached_list()
     poll(); root.mainloop()
 else:
