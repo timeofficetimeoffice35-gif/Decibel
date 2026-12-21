@@ -1,0 +1,25 @@
+GITHUB UPDATE - STEPS
+=====================
+0. PEHLE (ek dafa): Admin ka kaam ke liye Data folder ka poora backup copy kar lein (Z:\...\Data ya jahan users.json hai).
+   Update ke baad Admin ki pehli sign-in data ko encrypt kar deti hai.
+
+1. GitHub repo kholen (Decibel). "Add file" > "Upload files". Is package ki SAARI files drag karein
+   (enroll_sync.py, README.md, UPDATE_STEPS.txt, .gitignore, docs/, pack.py, .github/ ...). Folder ke andar wali files wahi purani jagah par aani chahiye:
+      .github/workflows/pages.yml   pack.py   enroll_sync.py   .gitignore   README.md   lp (1).ico   docs/README_ACCESS_FOLDER.txt
+   Agar browser .github folder upload na kare to sirf enroll_sync.py, README.md, .gitignore, UPDATE_STEPS.txt, docs/ upload karein - baqi pehle se sahi hain.
+2. Commit message: "Encrypted data folder + locked folder login". "Commit changes".
+3. Actions tab: "Publish code to Pages" green tick aane tak intezar (1-2 minute). Lal cross = syntax error, pichla version live rehta hai.
+4. SAB PCs par exe band karke dobara kholein: naya code khud aa jata hai.
+5. LOADER EXE DOBARA BANAYEN (ek dafa) - cryptography ke saath (README.md ka "ZAROORI" hissa) aur PCs par naya exe/Install.bat chalwayen.
+   Check: Sourcing > Login > Users panel: "Data folder: ENCRYPTED".
+6. ADMIN sab se pehle sign-in kare (jis ka ID data me Admin hai). Is par data encrypt hota hai aur RECOVERY KEY DIKHTI HAI -> likh lein / photo le lein.
+   Us ke baad baqi users apne PURANE password se sign-in karen (pehli dafa), phir wahi password unka kunji ban jata hai.
+7. Backup: roz ki e-mail me LeaveUploader_Data_Backup_<date>.zip aayegi - mails delete na karein. Data folder ka IT backup bhi rakhein.
+
+ROLLBACK (agar kuch bigre): GitHub me enroll_sync.py > History > purana version > "..." > Revert / purani file dobara upload.
+Agar data PEHLE hi encrypt ho chuka ho to purana code usay nahi parh sakta - us surat me naya code hi rakhein aur Data backup (step 0) se pehli halat wapas lein.
+
+SECURITY - dekhein
+ * enroll_sync.py me Decibel ID / password (ST.404473) likha hua hai. Ye Pages ki data.txt me bhi jata hai (base64 + zlib, koi bhi parh sakta hai jo URL jane).
+   Is ka Decibel password badal dein aur repo Private rakhein. Program ka pehla Admin bhi isi default se bana tha - mashwara chahiye to batayen.
+ * Kabhi push na karein: Data folder, keys.json, users.json, *.lus (ab .gitignore me hain).
