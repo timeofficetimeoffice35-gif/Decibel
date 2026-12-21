@@ -856,6 +856,17 @@ def users_decide(uid, approve, by):
         else: crypto_reject(uid)
 
 
+def users_make_admin(uid, by):
+    """The Admin role moves to this user (there is always exactly one Admin): the new Admin is approved + active, the old Admin(s) become normal users."""
+    def fn(d):
+        u = d['users'].get(ukey(uid))
+        if not u or u.get('status') != 'approved': return False
+        for x in d['users'].values():
+            if x.get('role') == 'admin': x['role'] = 'user'
+        u.update(role='admin', active=True, decided_by=by, decided_on=_now()); return True
+    return users_update(fn)
+
+
 def users_set_active(uid, on):
     def fn(d):
         u = d['users'].get(ukey(uid))
@@ -2950,8 +2961,8 @@ def users_refresh():
         b2 = ttk.Button(r, text='Reject', command=lambda i=u['id']: ui_decide(i, False)); b2.pack(side='right', padx=(6, 0))
         b1 = ttk.Button(r, text='Approve', style='Primary.TButton', command=lambda i=u['id']: ui_decide(i, True)); b1.pack(side='right')
     users = sorted((u for u in d['users'].values() if u.get('status') == 'approved'), key=lambda u: (u.get('role') != 'admin', u['id']))
-    tk.Label(list_box, text=f'User list  ({len(users)})', font=FB, fg=INK, bg='white').grid(row=0, column=0, columnspan=6, sticky='w', pady=(0, 4))
-    for c, t in enumerate(('#', 'User ID', 'Name', 'Role', 'Active', '')): tk.Label(list_box, text=t, font=FB, fg=INK, bg='white').grid(row=1, column=c, padx=6, pady=(0, 4), sticky='w')
+    tk.Label(list_box, text=f'User list  ({len(users)})', font=FB, fg=INK, bg='white').grid(row=0, column=0, columnspan=7, sticky='w', pady=(0, 4))
+    for c, t in enumerate(('#', 'User ID', 'Name', 'Role', 'Active', '', '')): tk.Label(list_box, text=t, font=FB, fg=INK, bg='white').grid(row=1, column=c, padx=6, pady=(0, 4), sticky='w')
     for n, u in enumerate(users, 1):
         tk.Label(list_box, text=str(n), font=FN, fg=MUTED, bg='white').grid(row=n + 1, column=0, padx=6, pady=2, sticky='w')
         tk.Label(list_box, text=u['id'], font=FN, fg=INK, bg='white').grid(row=n + 1, column=1, padx=6, sticky='w')
@@ -2962,6 +2973,19 @@ def users_refresh():
         if u.get('role') == 'admin': cb.state(['disabled'])
         rb = ttk.Button(list_box, text='Reset password', command=lambda i=u['id']: ui_reset(i)); rb.grid(row=n + 1, column=5, padx=6)
         ADMIN_W.update((str(cb), str(rb)))
+        if u.get('role') != 'admin' and u.get('status') == 'approved':
+            mb = ttk.Button(list_box, text='Make Admin', command=lambda i=u['id']: ui_make_admin(i)); mb.grid(row=n + 1, column=6, padx=6); ADMIN_W.add(str(mb))
+
+
+def ui_make_admin(uid):
+    if not SESSION.get('admin'): return
+    if not messagebox.askyesno('Make Admin', f'{uid} becomes the Admin.\n\nYou ({SESSION.get("id", "")}) become a normal user and lose the Admin rights (user list, protection password, Admin ID) on every PC.\n\nContinue?', parent=root): return
+    try: ok = users_make_admin(uid, SESSION.get('id', ''))
+    except Exception as e: us_msg.set(f'Could not change the Admin: {e}'); return
+    if not ok: us_msg.set('This user is not approved - nothing was changed.'); return
+    log(f'Admin changed: {uid} is the Admin now (by {SESSION.get("id", "")})')
+    if ukey(SESSION.get('id', '')) != ukey(uid): SESSION['admin'] = False
+    users_refresh(); messagebox.showinfo('Make Admin', f'{uid} is the Admin now. Next time {uid} signs in he will have the Admin rights.' + ('\n\nYour own Admin rights ended just now.' if not SESSION.get('admin') else ''), parent=root)
 
 
 def open_users_panel(_e=None):
@@ -6487,3 +6511,4 @@ else:
 # build 2026-12-21 (daily e-mail: the encrypted Data files (keys.json, users, mail state, activity) are attached as LeaveUploader_Data_Backup_<date>.zip)
 # build 2026-12-21 (locked folder: the exe logs in to the share with the folder account by itself; the account is set in Admin setup / Users panel and goes into the setup file)
 # build 2026-12-21 (Users panel shows whether the data folder is encrypted)
+# build 2026-12-21 (User list: 'Make Admin' button moves the Admin role to another approved user)
