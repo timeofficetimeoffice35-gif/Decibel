@@ -8,3 +8,17 @@ dist/
 __pycache__/
 *.spec
 site/
+
+# data of the program - NEVER publish
+Data/
+keys.json
+keys.json.bak
+users.json
+users.json.bak
+activity.jsonl
+mail_state.json
+tamper.log
+Backup/
+*.lus
+.sealed
+.act_sealed
