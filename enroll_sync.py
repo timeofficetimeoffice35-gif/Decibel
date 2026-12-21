@@ -5,7 +5,7 @@
  * Daily punch logs + report files are e-mailed automatically (Email tab).
  * Protected: the exe needs the password to open, and every entry / edit / Stop / Restore / Exit needs it too. The reset key (built into the exe, see PW_HASH) is needed to change the password and works on any PC / network.
 Needs the ZKTeco SDK registered on this PC (zkemkeeper.dll) and a 32-bit build of this exe."""
-import csv, hashlib, hmac, http.cookiejar, io, json, os, queue, re, shutil, smtplib, socket, sqlite3, ssl, tempfile, threading, time, urllib.parse, urllib.request, uuid
+import base64, csv, hashlib, hmac, http.cookiejar, io, json, os, queue, re, shutil, smtplib, socket, sqlite3, ssl, tempfile, threading, time, urllib.parse, urllib.request, uuid
 from datetime import date, datetime, timedelta, time as dtime
 from email.message import EmailMessage
 import html as htmllib
@@ -114,6 +114,8 @@ def norm(s):
 # ---------------------------------------------------------------- shared users + activity (ONE folder that every PC uses)
 # Users (sign-up, approval, Active, passwords as hashes) and the activity records live in the "shared data folder". When the exe runs on more than one PC, all of them point
 # to the same folder (a network share), so a user signs up ONCE and can sign in on every PC. Set SHARED_DEFAULT before building the exe and no PC needs any setup.
+SHARE_USER_DEFAULT = ''      # optional: the Windows account that is allowed into the locked folder (built into the exe) - or set it in the Admin setup / Users panel
+SHARE_PASS_DEFAULT = ''      # and its password (a setup file / the Admin setup can also set it, so nothing has to be typed here)
 SHARED_DEFAULT = r'\\STPL-BACKUP\HR-Time Office_Share Folder$'      # the server folder of this company (a folder saved on a PC / setup file only replaces it when it is the same server)
 
 
@@ -152,6 +154,114 @@ def set_shared_dir(d):
 def shared_is_set(): return bool((cfg.get('shared_dir') or SHARED_DEFAULT or '').strip())
 
 
+def on_network(path):
+    """True when the path is on a network share (a UNC path or a mapped network drive)."""
+    try: return unc_path(os.path.abspath(path)).startswith('\\\\')
+    except Exception: return False
+
+
+def _obf(text, enc):
+    """Not shown in clear in the settings / setup file (a light cover, not encryption: the exe has to be able to read it)."""
+    k = hashlib.sha256(b'LeaveUploader-share-login|' + PW_SALT).digest()
+    if enc: return base64.b64encode(bytes(c ^ k[i % 32] for i, c in enumerate(str(text).encode('utf-8')))).decode('ascii')
+    return bytes(c ^ k[i % 32] for i, c in enumerate(base64.b64decode(text))).decode('utf-8')
+
+
+def share_login():
+    """(account, password) that unlocks the data folder on the server. ('', '') = the folder needs no extra login (Windows login of the user is used)."""
+    u = (cfg.get('share_user') or SHARE_USER_DEFAULT or '').strip()
+    try: p = _obf(cfg['share_pw'], False) if cfg.get('share_pw') else SHARE_PASS_DEFAULT
+    except Exception: p = SHARE_PASS_DEFAULT
+    return u, p
+
+
+def set_share_login(user, pw):
+    cfg['share_user'] = str(user or '').strip(); cfg['share_pw'] = _obf(pw, True) if pw else ''; save_json(CFG_FILE, cfg)
+
+
+def _share_root(path):
+    m = re.match(r'^(\\\\[^\\]+\\[^\\]+)', unc_path(str(path or '').strip()))
+    return m.group(1) if m else ''
+
+
+def _share_err(rc):
+    return {1219: 'Windows already has a connection to this server with another account (for example the mapped drive Z:). Write the SERVER NAME instead of the IP address in the folder path (or the IP instead of the name), or disconnect the other drive.',
+            1326: 'The folder account or its password is wrong.', 86: 'The folder account or its password is wrong.', 1244: 'The server wants a login.',
+            53: 'The server or the share was not found (check the path and the network).', 67: 'The share name was not found on the server.', 5: 'Access denied for the folder account.',
+            1203: 'The server was not found.', 1222: 'There is no network connection.'}.get(rc, f'Windows could not connect to the folder (error {rc}).')
+
+
+def share_connect(path=None, force=False):
+    """Logs in to the share of the data folder with the folder account - the same as typing the folder password - before the folder is used. -> (ok, message).
+    Nothing to do when no folder account is set, when the folder is open already, or when this is not Windows."""
+    u, pw = share_login(); path = path or (shared_dir() if shared_is_set() else '')
+    if not u or not path or os.name != 'nt': return True, ''
+    root = _share_root(path)
+    if not root: return True, ''
+    try:
+        if not force and os.path.isdir(path): return True, ''
+    except OSError: pass
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class NETRESOURCE(ctypes.Structure):
+            _fields_ = [('dwScope', wintypes.DWORD), ('dwType', wintypes.DWORD), ('dwDisplayType', wintypes.DWORD), ('dwUsage', wintypes.DWORD), ('lpLocalName', wintypes.LPWSTR),
+                        ('lpRemoteName', wintypes.LPWSTR), ('lpComment', wintypes.LPWSTR), ('lpProvider', wintypes.LPWSTR)]
+        mpr = ctypes.WinDLL('mpr')
+        mpr.WNetAddConnection2W.argtypes = [ctypes.POINTER(NETRESOURCE), wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD]
+        mpr.WNetCancelConnection2W.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.BOOL]
+        nr = NETRESOURCE(); nr.dwType = 1; nr.lpRemoteName = root                  # RESOURCETYPE_DISK, no drive letter: only this program uses the connection
+        try: mpr.WNetCancelConnection2W(root, 0, True)                              # an old connection (lost / with a wrong password) is dropped first
+        except Exception: pass
+        rc = mpr.WNetAddConnection2W(ctypes.byref(nr), pw, u, 0)
+    except Exception as e: return False, f'The folder could not be unlocked: {e}'
+    if rc == 0 or (rc == 1219 and os.path.isdir(path)): return True, ''
+    log(f'Folder login failed ({rc}) for {root}'); return False, _share_err(rc)
+
+
+def auto_link():
+    """The exe lies in the access folder (a network folder): the data folder is  <exe folder>\\Data  - nobody types a path and no setup file is needed.
+    The data of an older server folder is copied once. Returns a message for the sign-in page or ''."""
+    try:
+        base = app_dir()
+        if not on_network(base): return ''
+        cand = os.path.join(base, 'Data')
+        if not os.path.isdir(cand) and os.path.exists(os.path.join(base, 'users.json')): cand = base      # the data already lies beside the exe
+        cand = unc_path(cand)
+        same = lambda a, b: os.path.normcase(os.path.normpath(a)) == os.path.normcase(os.path.normpath(b))
+        if cfg.get('shared_dir') and same(cfg['shared_dir'], cand): return ''
+        os.makedirs(cand, exist_ok=True)
+        msg, old = '', (shared_dir() if shared_is_set() else '')
+        if old and not same(old, cand) and not os.path.exists(os.path.join(cand, 'users.json')) and os.path.exists(os.path.join(old, 'users.json')):
+            for fn in ('users.json', 'users.json.bak', 'keys.json', 'keys.json.bak', 'activity.jsonl', 'mail_state.json'):                 # first start in the access folder: the older data comes along
+                if os.path.exists(os.path.join(old, fn)): shutil.copy2(os.path.join(old, fn), os.path.join(cand, fn))
+            msg = 'The users and records of the older data folder were copied into the access folder.'; log(f'Data copied from {old} to {cand}')
+        pinned = cfg.get('server_id', '')
+        if pinned and folder_server_id(cand) != pinned:
+            log(f'Access folder ignored (not the registered data): {cand}')
+            return 'The exe lies in a folder whose data is not the data registered on this PC, so it was ignored.'
+        set_shared_dir(cand); log(f'Data folder linked automatically: {cand}')
+        return msg
+    except Exception as e:
+        log(f'Auto link: {e}'); return ''
+
+
+def setup_this_pc():
+    """First start from the access folder on a PC: asks once, then puts a "Leave Uploader" shortcut to THIS exe on the Desktop (the exe stays in the access folder, so every PC always runs the newest one)."""
+    import sys, subprocess
+    try:
+        if not getattr(sys, 'frozen', False) or cfg.get('pc_setup') or not on_network(app_dir()): return
+        if not messagebox.askyesno('Set up this PC', 'This PC is not set up yet.\n\nSet it up now?\nThe access folder is remembered on this PC and a "Leave Uploader" shortcut is put on the Desktop.', parent=root): return
+        exe = unc_path(sys.executable).replace("'", "''")
+        ps = ("$s=(New-Object -ComObject WScript.Shell).CreateShortcut([Environment]::GetFolderPath('Desktop')+'\\Leave Uploader.lnk'); "
+              f"$s.TargetPath='{exe}'; $s.WorkingDirectory='{APP}'; $s.IconLocation='{exe},0'; $s.Save()")
+        subprocess.run(['powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', ps], creationflags=0x08000000, timeout=40)
+        cfg['pc_setup'] = True; save_json(CFG_FILE, cfg); log('This PC was set up from the access folder (Desktop shortcut created).')
+        messagebox.showinfo('Set up this PC', 'Done. Next time open "Leave Uploader" from the Desktop.', parent=root)
+    except Exception as e: log(f'Set up this PC: {e}')
+
+
 def shared_test(path):
     """Tries to write / read / delete a small file in the folder -> (True, '') or (False, reason)."""
     path = str(path or '').strip().strip('"').strip("'")
@@ -166,17 +276,24 @@ def shared_test(path):
 
 
 def folder_server_id(path):
-    """Identity of the server folder (kept inside its users.json). '' = folder has no identity yet, None = cannot be read."""
+    """Identity of the server folder. '' = folder has no identity yet, None = cannot be read. (Encrypted folder: kept readable in keys.json.)"""
+    k = _load_keys(os.path.join(path, 'keys.json')) or _load_keys(os.path.join(path, 'keys.json.bak'))
+    if k is not None: return str(k.get('server_id', ''))
     try: return str(((_read_file(os.path.join(path, 'users.json')).get('settings')) or {}).get('server_id', ''))
     except Exception: return None
 
 
-def shared_apply(path):
+def shared_apply(path, user=None, pw=None):
     """Test the folder, remember it on this PC, open (or create) the user list in it -> (ok, message).
     Once this PC is registered with a server, only that server's folder (or the same data moved to a new place) is accepted - never another folder."""
     path = str(path or '').strip().strip('"').strip("'")
-    ok, msg = shared_test(path)
-    if not ok: return False, msg
+    keep = (cfg.get('share_user'), cfg.get('share_pw'))
+    if user is not None and (user.strip() or pw):                                  # a folder account was typed: the folder is unlocked with it
+        set_share_login(user or cfg.get('share_user', ''), pw if pw else (_obf(cfg['share_pw'], False) if cfg.get('share_pw') else ''))
+    ok, msg = share_connect(path, True)
+    if ok: ok, msg = shared_test(path)
+    if not ok:
+        cfg['share_user'], cfg['share_pw'] = keep; save_json(CFG_FILE, cfg); return False, msg
     pinned, old = cfg.get('server_id', ''), (shared_dir() if shared_is_set() else '')
     same = bool(old) and os.path.normcase(os.path.normpath(unc_path(path))) == os.path.normcase(os.path.normpath(old))
     moving = bool(pinned) and not same
@@ -184,17 +301,22 @@ def shared_apply(path):
         newu = os.path.join(path, 'users.json')
         if not os.path.exists(newu):                                                  # the Admin moves the server: the data of the registered folder is copied first
             try:
-                for fn in ('users.json', 'users.json.bak', 'activity.jsonl', 'mail_state.json'):
+                for fn in ('users.json', 'users.json.bak', 'keys.json', 'keys.json.bak', 'activity.jsonl', 'mail_state.json'):
                     if os.path.exists(os.path.join(old, fn)): shutil.copy2(os.path.join(old, fn), os.path.join(path, fn))
             except Exception as e: return False, f'The data of the registered server folder could not be copied to this folder: {e}'
         if folder_server_id(path) != pinned:
             return False, 'This is not the registered server folder. This PC can only work with the server folder that the Admin registered (or a copy of that same folder).'
-        try: users_update(lambda d: d.setdefault('settings', {}).__setitem__('moved_to', {'path': unc_path(path), 'by': SESSION.get('id', ''), 'on': _now()}))   # every other PC follows by itself
+        _mv = {'path': unc_path(path), 'by': SESSION.get('id', ''), 'on': _now()}
+        try:                                                                          # written in the OLD folder: every other PC follows by itself
+            if _crypto_on(): keys_update(lambda k: k.__setitem__('moved_to', _mv))
+            else: users_update(lambda d: d.setdefault('settings', {}).__setitem__('moved_to', _mv))
         except Exception: pass
-    set_shared_dir(path)
+    set_shared_dir(path); _KEYS_SEEN[0] = False
     try:
-        if moving: users_update(lambda d: d.setdefault('settings', {}).pop('moved_to', None))
-        n = len(users_read()['users'])
+        if moving and _crypto_on(): keys_update(lambda k: k.pop('moved_to', None))
+        elif moving: users_update(lambda d: d.setdefault('settings', {}).pop('moved_to', None))
+        try: n = len(users_read()['users'])
+        except NeedSignIn: n = len((keys_read() or {}).get('slots') or {})
     except Exception as e: return False, f'The folder works but the user list could not be opened: {e}'
     ok, msg = server_check()
     if not ok: return False, msg
@@ -216,12 +338,15 @@ def setup_import():
         path = str(d['server_folder']).strip()
         if shared_is_set() and os.path.normcase(os.path.normpath(shared_dir())) == os.path.normcase(os.path.normpath(path)): return ''
         pinned = cfg.get('server_id', '')
+        if pinned and d.get('share_user') and not cfg.get('share_user'): cfg['share_user'], cfg['share_pw'] = str(d['share_user']), str(d.get('share_pw', '')); share_connect(path, True)
         if pinned and folder_server_id(path) != pinned:                              # this PC is registered with ONE server: a setup file of another (or unreachable) folder is ignored
             log(f'Setup file ignored (not the registered server folder): {path}')
             return 'A setup file for a different server folder was ignored. This PC stays connected to the registered server folder only.'
         if d.get('server_id') and not pinned: cfg['server_id'] = str(d['server_id'])   # a new PC is tied to the Admin's server from the setup file
+        if d.get('share_user'): cfg['share_user'], cfg['share_pw'] = str(d['share_user']), str(d.get('share_pw', ''))
         set_shared_dir(path); log(f'Server folder set from the setup file: {path}')
-        ok, msg = shared_test(path)
+        ok, msg = share_connect(path, True)
+        if ok: ok, msg = shared_test(path)
         return 'This PC was set up from the Admin setup file.' + ('' if ok else ' The server folder is not reachable right now.')
     return ''
 
@@ -284,27 +409,354 @@ def _migrate():
     return {'users': users, 'settings': {'server_id': uuid.uuid4().hex}}
 
 
+_SEAL_KEY = hashlib.sha256(b'LeaveUploader-data-seal-v1|' + PW_SALT).digest()          # built into the exe
+
+
+def _seal_of(obj):
+    return hmac.new(_SEAL_KEY, json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(',', ':')).encode('utf-8'), hashlib.sha256).hexdigest()
+
+
+def _tamper_note(p, msg):
+    try:
+        with open(os.path.join(os.path.dirname(p), 'tamper.log'), 'a', encoding='utf-8') as f: f.write(f'{_now()}  {socket.gethostname()}  {SESSION.get("id", "")}  {msg}\n')
+    except Exception: pass
+    log(f'DATA WARNING: {msg}')
+
+
+def _backup_files(p):
+    d, stem = os.path.join(os.path.dirname(p), 'Backup'), os.path.splitext(os.path.basename(p))[0]
+    try: return [os.path.join(d, x) for x in sorted(os.listdir(d), reverse=True) if x.startswith(stem + '_') and x.endswith('.json')]
+    except OSError: return []
+
+
+# ---------------------------------------------------------------- encrypted data: every file in the Data folder is AES-256-GCM encrypted with ONE data key (DK).
+# DK is never stored in the clear: keys.json holds one "slot" per user = DK locked with a key made from THAT user's password (scrypt).
+# Only a user who signs in with his own password can open DK; nobody can read the Data files with Explorer / Notepad / a copy of the folder.
+CRY = {'dk': None}                                                                     # the data key of this signed-in session (memory only)
+_KEYS_SEEN = [False]
+
+
+class NeedSignIn(Exception): pass
+
+
+def _crypto_ok():
+    try:
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM  # noqa: F401
+        from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey  # noqa: F401
+        return hasattr(hashlib, 'scrypt')
+    except Exception: return False
+
+
+def _b64(b): return base64.b64encode(b).decode('ascii')
+
+
+def _ub64(t): return base64.b64decode(t)
+
+
+def _kek(pw, salt): return hashlib.scrypt(nz(pw).encode('utf-8'), salt=salt, n=2 ** 14, r=8, p=1, maxmem=64 * 1024 * 1024, dklen=32)
+
+
+def _hk(secret):
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+    return HKDF(algorithm=hashes.SHA256(), length=32, salt=None, info=b'LeaveUploader-slot-v2').derive(secret)
+
+
+def _enc(key, data):
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    n = os.urandom(12); return _b64(n), _b64(AESGCM(key).encrypt(n, data, None))
+
+
+def _dec(key, n, c):
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    return AESGCM(key).decrypt(_ub64(n), _ub64(c), None)
+
+
+def _keys_file(): return os.path.join(shared_dir(), 'keys.json')
+
+
+def _crypto_on():
+    """True when this data folder is encrypted (keys.json exists). Once seen it stays True for this run."""
+    if _KEYS_SEEN[0]: return True
+    try:
+        if os.path.exists(_keys_file()) or os.path.exists(_keys_file() + '.bak'): _KEYS_SEEN[0] = True
+    except Exception: pass
+    return _KEYS_SEEN[0]
+
+
+def _load_keys(path):
+    try:
+        with open(path, encoding='utf-8') as f: d = json.load(f)
+    except Exception: return None
+    if not isinstance(d, dict): return None
+    seal = d.pop('_seal', None)
+    return d if seal and hmac.compare_digest(str(seal), _seal_of(d)) else None
+
+
+def keys_read():
+    p = _keys_file()
+    for c in (p, p + '.bak'):
+        d = _load_keys(c)
+        if d is not None: return d
+    return None
+
+
+def _keys_write(k):
+    p = _keys_file(); body = {x: v for x, v in k.items() if x != '_seal'}; out = dict(body); out['_seal'] = _seal_of(body)
+    tmp = p + '.tmp'
+    with open(tmp, 'w', encoding='utf-8') as f: json.dump(out, f, indent=1)
+    if _load_keys(p) is not None:
+        try:
+            shutil.copyfile(p, p + '.bak'); bd = os.path.join(os.path.dirname(p), 'Backup'); os.makedirs(bd, exist_ok=True)
+            bf = os.path.join(bd, f'keys_{datetime.now():%Y%m%d}.json')
+            if not os.path.exists(bf): shutil.copyfile(p, bf)
+        except OSError: pass
+    os.replace(tmp, p); _KEYS_SEEN[0] = True
+
+
+def keys_update(fn):
+    p = _keys_file()
+    with _FLock(p):
+        k = keys_read() or {'v': 2, 'slots': {}, 'pending': {}}
+        res = fn(k); _keys_write(k)
+    return res
+
+
+def _pw_slot(dk, uid, pw):
+    salt = os.urandom(16); n, w = _enc(_kek(pw, salt), dk)
+    return {'t': 'pw', 'id': uid_norm(uid), 's': _b64(salt), 'n': n, 'w': w}
+
+
+def _rec_key_new():
+    import secrets
+    t = secrets.token_hex(10).upper(); return '-'.join(t[i:i + 4] for i in range(0, 20, 4))
+
+
+def _rec_norm(t): return re.sub(r'[^0-9A-F]', '', str(t).upper())
+
+
+def _rec_slot(dk, rkey):
+    salt = os.urandom(16); n, w = _enc(_kek(_rec_norm(rkey), salt), dk)
+    return {'s': _b64(salt), 'n': n, 'w': w}
+
+
+def crypto_open(uid, pw):
+    """Opens the data key with the password of THIS user -> (True, '') or (False, reason). Reasons: 'unknown', 'pending', 'rejected', 'wrong'."""
+    k = keys_read() or {}; uk = ukey(uid); sl = (k.get('slots') or {}).get(uk)
+    if not sl:
+        if uk in (k.get('pending') or {}): return False, 'pending'
+        if uk in (k.get('rejected') or {}): return False, 'rejected'
+        return False, 'unknown'
+    try:
+        t = sl.get('t')
+        if t == 'pw': dk = _dec(_kek(pw, _ub64(sl['s'])), sl['n'], sl['w'])
+        elif t == 'box':                                                               # approved by the Admin, first sign-in of the user
+            from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
+            priv = X25519PrivateKey.from_private_bytes(_dec(_kek(pw, _ub64(sl['s'])), sl['pn'], sl['pc']))
+            dk = _dec(_hk(priv.exchange(X25519PublicKey.from_public_bytes(_ub64(sl['e'])))), sl['n'], sl['w'])
+        elif t == 'mig':                                                               # carried over from the older version: the old password hash opens it once
+            dk = _dec(_hk(bytes.fromhex(_hash(nz(pw), bytes.fromhex(sl['s'])))), sl['n'], sl['w'])
+        else: return False, 'wrong'
+    except Exception: return False, 'wrong'
+    CRY['dk'] = dk
+    if sl.get('t') != 'pw':                                                            # from now on this user's own password locks the key
+        try: keys_update(lambda kk: kk['slots'].__setitem__(uk, _pw_slot(dk, sl.get('id') or uid, pw)))
+        except Exception as e: log(f'Key slot could not be upgraded: {e}')
+    return True, ''
+
+
+def crypto_open_rec(rkey):
+    k = keys_read() or {}; r = k.get('rec')
+    if not r: return False, 'wrong'
+    try: CRY['dk'] = _dec(_kek(_rec_norm(rkey), _ub64(r['s'])), r['n'], r['w'])
+    except Exception: return False, 'wrong'
+    return True, ''
+
+
+def crypto_set_pw(uid, new):
+    """Locks the data key with a NEW password of this user (needs the data key = a signed-in session)."""
+    dk = CRY['dk']
+    if not dk: raise NeedSignIn('sign in first')
+    uk = ukey(uid); keys_update(lambda kk: kk.setdefault('slots', {}).__setitem__(uk, _pw_slot(dk, uid, new)))
+
+
+def crypto_signup_pending(uid, name, pw):
+    """A new user (no access yet): his own key pair; the private key is locked with HIS password. The Admin approves -> DK is sent to his public key."""
+    from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+    from cryptography.hazmat.primitives.serialization import Encoding, PrivateFormat, PublicFormat, NoEncryption
+    priv = X25519PrivateKey.generate()
+    raw, pub = priv.private_bytes(Encoding.Raw, PrivateFormat.Raw, NoEncryption()), priv.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+    salt = os.urandom(16); pn, pc = _enc(_kek(pw, salt), raw)
+    keys_update(lambda k: k.setdefault('pending', {}).__setitem__(ukey(uid), {'id': uid_norm(uid), 'name': name, 's': _b64(salt), 'pub': _b64(pub), 'pn': pn, 'pc': pc, 'requested': _now()}))
+
+
+def crypto_grant(uid):
+    """The Admin approves a request: the data key is locked for that user's public key. Needs the data key (Admin signed in)."""
+    dk = CRY['dk']
+    if not dk: raise NeedSignIn('sign in first')
+    uk = ukey(uid)
+
+    def fn(k):
+        pv = (k.get('pending') or {}).get(uk)
+        if not pv: return False
+        if pv.get('legacy'):
+            n, w = _enc(_hk(bytes.fromhex(pv['legacy']['h'])), dk); sl = {'t': 'mig', 'id': pv['id'], 's': pv['legacy']['s'], 'n': n, 'w': w}
+        else:
+            from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
+            from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+            eph = X25519PrivateKey.generate()
+            n, w = _enc(_hk(eph.exchange(X25519PublicKey.from_public_bytes(_ub64(pv['pub'])))), dk)
+            sl = {'t': 'box', 'id': pv['id'], 's': pv['s'], 'pn': pv['pn'], 'pc': pv['pc'], 'e': _b64(eph.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)), 'n': n, 'w': w}
+        k.setdefault('slots', {})[uk] = sl; k['pending'].pop(uk, None); (k.get('rejected') or {}).pop(uk, None); return True
+    return keys_update(fn)
+
+
+def crypto_reject(uid):
+    uk = ukey(uid)
+    def fn(k): k.get('pending', {}).pop(uk, None); k.setdefault('rejected', {})[uk] = _now()
+    keys_update(fn)
+
+
+def crypto_bootstrap(entries, server_id=None):
+    """New data folder: makes the data key + the first users. entries = [(uid, name, password, role, status, active)] -> the RECOVERY KEY (shown once)."""
+    dk = os.urandom(32); CRY['dk'] = dk; rkey = _rec_key_new(); users = {}
+    k = {'v': 2, 'server_id': server_id or uuid.uuid4().hex, 'slots': {}, 'pending': {}, 'rec': _rec_slot(dk, rkey)}
+    for uid, name, pw, role, status, active in entries:
+        users[ukey(uid)] = _new_user(uid_norm(uid), name, pw, role, status, active)
+        if status == 'approved': k['slots'][ukey(uid)] = _pw_slot(dk, uid, pw)
+    os.makedirs(shared_dir(), exist_ok=True); _keys_write(k)                           # keys first, then the (now encrypted) user file
+    _write_file(_users_file(), {'users': users, 'settings': {'server_id': k['server_id']}})
+    return rkey
+
+
+def crypto_migrate(adm_uid, adm_pw, d):
+    """The Admin signs in on data of the older (readable) version: everything is encrypted now. d = the user list read before. -> the RECOVERY KEY."""
+    p = _users_file(); uk_adm = ukey(adm_uid)
+    dk = os.urandom(32); CRY['dk'] = dk; rkey = _rec_key_new()
+    k = {'v': 2, 'server_id': (d.get('settings') or {}).get('server_id') or uuid.uuid4().hex, 'slots': {}, 'pending': {}, 'rec': _rec_slot(dk, rkey), 'migrating': True}
+    for uk, u in d['users'].items():
+        st, has = u.get('status'), bool(u.get('salt') and u.get('hash'))
+        if uk == uk_adm: k['slots'][uk] = _pw_slot(dk, u['id'], adm_pw)
+        elif st == 'approved' and has:
+            n, w = _enc(_hk(bytes.fromhex(u['hash'])), dk); k['slots'][uk] = {'t': 'mig', 'id': u['id'], 's': u['salt'], 'n': n, 'w': w}
+        elif st == 'pending' and has: k['pending'][uk] = {'id': u['id'], 'name': u.get('name', ''), 'legacy': {'s': u['salt'], 'h': u['hash']}, 'requested': u.get('requested', _now())}
+    _keys_write(k)
+    base = os.path.dirname(p); marker = os.path.join(base, '.sealed')
+    d2 = {x: v for x, v in d.items()}
+    _write_file(p, d2)                                                                  # users.json (+ .bak + Backup copy) encrypted
+    bd = os.path.join(base, 'Backup')
+    if os.path.isdir(bd):
+        for x in os.listdir(bd):
+            f = os.path.join(bd, x)
+            try:
+                if x.startswith('keys_'): continue
+                with open(f, encoding='utf-8') as fh: raw = json.load(fh)
+                if isinstance(raw, dict) and 'c' not in raw: raw.pop('_seal', None); _dump_sealed(f, raw)
+            except Exception:
+                try: os.remove(f)
+                except OSError: pass
+    ap = os.path.join(base, 'activity.jsonl')                                           # the records: every line encrypted
+    if os.path.exists(ap):
+        out = []
+        with open(ap, encoding='utf-8') as fh:
+            for ln in fh:
+                try: r = json.loads(ln)
+                except ValueError: continue
+                if 'c' in r and 'n' in r: out.append(ln.strip()); continue
+                r.pop('_s', None); n, c = _enc(dk, json.dumps(r, ensure_ascii=False).encode('utf-8')); out.append(json.dumps({'n': n, 'c': c}))
+        with _FLock(ap):
+            with open(ap + '.tmp', 'w', encoding='utf-8') as fh: fh.write(''.join(x + '\n' for x in out))
+            os.replace(ap + '.tmp', ap)
+    mp = os.path.join(base, 'mail_state.json')
+    if os.path.exists(mp): _mail_save(mp, load_json(mp, {}))
+    keys_update(lambda kk: kk.pop('migrating', None))
+    log('The data folder was encrypted (every user now opens it with his own password).')
+    return rkey
+
+
+def _load_sealed(path, marker):
+    """The document of a file, or None when it was changed, damaged or does not exist (encrypted file -> needs the data key of the signed-in user)."""
+    try:
+        with open(path, encoding='utf-8') as f: d = json.load(f)
+    except Exception: return None
+    if not isinstance(d, dict): return None
+    if 'c' in d and 'n' in d:
+        if not CRY['dk']: raise NeedSignIn('Sign in first.')
+        try:
+            body = json.loads(_dec(CRY['dk'], d['n'], d['c']).decode('utf-8'))
+            return body if isinstance(body, dict) else None
+        except Exception: return None
+    if _crypto_on() and not (keys_read() or {}).get('migrating'): return None          # in an encrypted folder a readable file is never accepted
+    seal = d.pop('_seal', None)
+    if seal is None: return d if not os.path.exists(marker) else None                # a file of the older version is accepted only until the first sealed save
+    return d if hmac.compare_digest(str(seal), _seal_of(d)) else None
+
+
 def _read_file(p):
-    d = load_json(p, None)
-    if d is None and os.path.exists(p + '.bak'): d = load_json(p + '.bak', None)
-    if not isinstance(d, dict): raise ValueError(f'the user file is damaged: {p}')
-    d.setdefault('users', {}); return d
+    """users.json is sealed with a signature: a file that somebody edited (role, active, password hash ...) is refused and the last good copy comes back."""
+    marker = os.path.join(os.path.dirname(p), '.sealed')
+    for i, c in enumerate([p, p + '.bak'] + _backup_files(p)):
+        d = _load_sealed(c, marker)
+        if d is not None:
+            if i:
+                _tamper_note(p, f'{os.path.basename(p)} was changed, damaged or missing - the copy {os.path.basename(c)} was put back')
+                try: shutil.copyfile(c, p)
+                except OSError: pass
+            d.setdefault('users', {}); return d
+    raise ValueError(f'the user file was changed or damaged and no good copy was found: {p}')
+
+
+def _dump_sealed(path, body):
+    body = {k: v for k, v in body.items() if k != '_seal'}
+    if _crypto_on():
+        if not CRY['dk']: raise NeedSignIn('Sign in first.')
+        n, c = _enc(CRY['dk'], json.dumps(body, ensure_ascii=False).encode('utf-8')); out = {'v': 2, 'n': n, 'c': c}
+    else:
+        out = dict(body); out['_seal'] = _seal_of(body)
+    tmp = path + '.tmp'
+    with open(tmp, 'w', encoding='utf-8') as f: json.dump(out, f, indent=1)
+    os.replace(tmp, path)
 
 
 def _write_file(p, d):
-    tmp = p + '.tmp'
-    with open(tmp, 'w', encoding='utf-8') as f: json.dump(d, f, indent=1)
-    if os.path.exists(p):
-        try: shutil.copyfile(p, p + '.bak')
+    marker = os.path.join(os.path.dirname(p), '.sealed')
+    cur = _load_sealed(p, marker)                                                     # only a file that is still good becomes a backup (a changed file never overwrites a good copy)
+    if cur is not None:
+        try:                                                                          # one copy per day, the last 30 days are kept (Backup folder next to users.json)
+            bd = os.path.join(os.path.dirname(p), 'Backup'); os.makedirs(bd, exist_ok=True)
+            bf = os.path.join(bd, f'{os.path.splitext(os.path.basename(p))[0]}_{datetime.now():%Y%m%d}.json')
+            if not os.path.exists(bf): _dump_sealed(bf, cur)
+            for x in sorted(os.listdir(bd))[:-30]: os.remove(os.path.join(bd, x))
         except OSError: pass
-    os.replace(tmp, p)
+    _dump_sealed(p, d)
+    try: _dump_sealed(p + '.bak', d)                                                  # a second copy of the newest version: if users.json is changed or deleted, this one comes back
+    except OSError: pass
+    try:
+        if not os.path.exists(marker): open(marker, 'w').close()
+    except OSError: pass
+
+
+def _legacy_cfg_users():
+    a, out = cfg.get('dc_admin_user') or {}, [u for u in (cfg.get('dc_users') or []) if u.get('id') and u.get('pw')]
+    return bool((a.get('id') and a.get('pw')) or out)
+
+
+def _users_doc(p):
+    """The user list of an encrypted folder (needs the data key) + the requests that are still waiting for the Admin (they live in keys.json)."""
+    if not CRY['dk']: raise NeedSignIn('Sign in first.')
+    d = _read_file(p)
+    for uk, pv in ((keys_read() or {}).get('pending') or {}).items():
+        if uk not in d['users']: d['users'][uk] = {'id': pv['id'], 'name': pv.get('name', ''), 'salt': '', 'hash': '', 'role': 'user', 'status': 'pending', 'active': True, 'requested': pv.get('requested', ''), 'decided_by': '', 'decided_on': ''}
+    return d
 
 
 def users_read():
     p = _users_file()
     if not os.path.isdir(os.path.dirname(p)):
         raise OSError('the server folder is not reachable. Check the network, open the folder once in File Explorer, then sign in again.')
+    if _crypto_on(): return _users_doc(p)
     if not os.path.exists(p):
+        if _crypto_ok(): return _migrate() if _legacy_cfg_users() else {'users': {}, 'settings': {}}          # a new folder is not written here: the first sign-up / the older Admin's sign-in makes it
         with _FLock(p):
             if not os.path.exists(p): _write_file(p, _migrate())
     return _read_file(p)
@@ -313,8 +765,9 @@ def users_read():
 def users_update(fn):
     """Locked read - change - write of the shared user file. fn(d) changes d and returns the result."""
     users_read(); p = _users_file()
+    if not _crypto_on() and _crypto_ok() and not os.path.exists(p): raise OSError('This data folder is not set up yet. The Admin has to sign in first.')
     with _FLock(p):
-        d = _read_file(p); res = fn(d); _write_file(p, d)
+        d = _users_doc(p) if _crypto_on() else _read_file(p); res = fn(d); _write_file(p, d)
     return res
 
 
@@ -337,7 +790,22 @@ def prot_ok(p):
     return bool(st) and hmac.compare_digest(_hash(nz(p), bytes.fromhex(st['salt'])), st['hash'])
 
 
+def _signup_crypto(uid, name, pw):
+    uk = ukey(uid)
+    if not _crypto_on():                                                              # a new data folder: the first user is the Admin and makes the keys
+        if _legacy_cfg_users(): return False, 'The Admin of the older version has to sign in first (the users are carried over). Then you can sign up.'
+        rkey = crypto_bootstrap([(uid_norm(uid), name, pw, 'admin', 'approved', True)])
+        cfg['server_id'] = (keys_read() or {}).get('server_id', ''); save_json(CFG_FILE, cfg); CRY['dk'] = None
+        return True, 'You are the first user, so this account is the Admin account. You can sign in now.\n\nRECOVERY KEY - write it down and keep it safe.\nIt is the only way back if the Admin password is forgotten:\n\n' + rkey
+    k = keys_read() or {}
+    if uk in (k.get('slots') or {}): return False, 'This User ID is already registered. Use Sign In (or Change password).'
+    if uk in (k.get('pending') or {}): return False, 'A request for this User ID is already waiting for the Admin.'
+    crypto_signup_pending(uid, name, pw)
+    return True, 'Your request was sent to the Admin. You can sign in after the Admin approves it.'
+
+
 def users_signup(uid, name, pw):
+    if _crypto_ok() and (_crypto_on() or not os.path.exists(_users_file())): return _signup_crypto(uid, name, pw)
     def fn(d):
         u = d['users'].get(ukey(uid))
         if u and u.get('status') == 'approved': return False, 'This User ID is already registered. Use Sign In (or Change password).'
@@ -348,11 +816,44 @@ def users_signup(uid, name, pw):
     return users_update(fn)
 
 
+def users_signin(uid, pw):
+    """-> (record, '', note) when the password is right, else (None, reason, ''). Reasons: unknown / pending / rejected / wrong.
+    In an encrypted folder the password itself opens the data key (a wrong password simply cannot open it). note = a message to show once (recovery key)."""
+    uk = ukey(uid)
+    if _crypto_on():
+        ok, why = crypto_open(uid, pw)
+        if not ok: return None, why, ''
+        d = users_read(); rec = d['users'].get(uk)
+        if rec is None: CRY['dk'] = None; return None, 'unknown', ''
+        if not rec.get('hash') or not _pw_ok(rec, pw):                                # first sign-in after the approval / a changed password: the check value is stored (self-healing)
+            def fx(dd):
+                u = dd['users'].get(uk)
+                if u: salt = os.urandom(16); u['salt'], u['hash'] = salt.hex(), _hash(nz(pw), salt)
+            try: users_update(fx); rec = users_read()['users'].get(uk) or rec
+            except Exception as e: log(f'Password check value not stored: {e}')
+        return rec, '', ''
+    d = users_read(); rec = d['users'].get(uk)
+    if rec is None: return None, 'unknown', ''
+    ok = _pw_ok(rec, pw)
+    if not ok and rec.get('role') == 'admin' and (check_password(pw) or check_master(pw)): ok = True      # way back in if the Admin password is forgotten: the program password
+    if not ok: return None, 'wrong', ''
+    note = ''
+    if _crypto_ok() and rec.get('role') == 'admin' and rec.get('status') == 'approved' and _pw_ok(rec, pw):          # data of the older version: the Admin's sign-in encrypts everything
+        try:
+            rkey = crypto_migrate(rec['id'], pw, d); rec = users_read()['users'].get(uk) or rec
+            note = 'All data in the server folder is encrypted now. From now on everybody opens it with his own password.\n\nRECOVERY KEY - write it down and keep it safe.\nIt is the only way back if the Admin password is forgotten:\n\n' + rkey
+        except Exception as e: log(f'Encryption of the data failed: {e}'); CRY['dk'] = None
+    return rec, '', note
+
+
 def users_decide(uid, approve, by):
     def fn(d):
         u = d['users'].get(ukey(uid))
         if u: u.update(status='approved' if approve else 'rejected', active=bool(approve) or u.get('active', True), decided_by=by, decided_on=_now())
     users_update(fn)
+    if _crypto_on():
+        if approve: crypto_grant(uid)
+        else: crypto_reject(uid)
 
 
 def users_set_active(uid, on):
@@ -363,6 +864,7 @@ def users_set_active(uid, on):
 
 
 def users_set_pw(uid, new):
+    if _crypto_on(): crypto_set_pw(uid, new)
     def fn(d):
         u = d['users'].get(ukey(uid))
         if u: salt = os.urandom(16); u['salt'], u['hash'] = salt.hex(), _hash(nz(new), salt)
@@ -370,12 +872,39 @@ def users_set_pw(uid, new):
 
 
 def users_change_pw(uid, old, new):
+    if _crypto_on():
+        k = keys_read() or {}; uk = ukey(uid)
+        if uk in (k.get('pending') or {}): return False, 'This User ID is not approved yet.'
+        if uk not in (k.get('slots') or {}): return False, 'This User ID is not registered (or not approved yet).'
+        ok, why = crypto_open(uid, old)
+        if not ok: return False, 'The old password is wrong.'
+        crypto_set_pw(uid, new)
+        def fx(d):
+            u = d['users'].get(uk)
+            if u: salt = os.urandom(16); u['salt'], u['hash'] = salt.hex(), _hash(nz(new), salt)
+        try: users_update(fx)
+        except Exception as e: log(f'Password check value not stored: {e}')
+        if not SESSION.get('id'): CRY['dk'] = None                                       # at the sign-in page nobody is signed in
+        return True, 'Your password was changed.'
     def fn(d):
         u = d['users'].get(ukey(uid))
         if not u or u.get('status') != 'approved': return False, 'This User ID is not registered (or not approved yet).'
         if not _pw_ok(u, old): return False, 'The old password is wrong.'
         salt = os.urandom(16); u['salt'], u['hash'] = salt.hex(), _hash(nz(new), salt); return True, 'Your password was changed.'
     return users_update(fn)
+
+
+def admin_recover(uid, rkey, new):
+    """Admin forgot the password: the RECOVERY KEY opens the data key once, the Admin gets a new password."""
+    if not _crypto_on(): return False, 'The recovery key is only for the encrypted data folder.'
+    ok, _w = crypto_open_rec(rkey)
+    if not ok: return False, 'The recovery key is wrong.'
+    try:
+        rec = users_read()['users'].get(ukey(uid))
+        if not rec or rec.get('role') != 'admin' or rec.get('status') != 'approved': return False, 'This is not the Admin User ID.'
+        users_set_pw(uid, new)
+    finally: CRY['dk'] = None
+    return True, 'The Admin password was changed. Sign in with the new password.'
 
 
 # ---------------------------------------------------------------- server identity: this PC works ONLY with the server folder that the Admin registered
@@ -390,7 +919,22 @@ def _srv_note(code, detail):
     except Exception: pass
 
 
+def _server_check_crypto():
+    pinned = cfg.get('server_id', '')
+    if not os.path.isdir(shared_dir()): _srv_note('S1', 'folder not reachable'); return False, 'The registered server folder is not reachable. Sign-in is not possible until it is reachable again. [S1]'
+    k = keys_read()
+    if k is None or not k.get('server_id'): _srv_note('S2', 'keys.json unreadable'); return False, 'The key file of the registered server folder is missing or was changed. Please tell the Admin. [S2]'
+    sid = str(k['server_id'])
+    if pinned and pinned != sid: _srv_note('S3', 'other server id'); return False, 'This is not the server folder registered for this PC. Sign-in is not possible with another folder. [S3]'
+    if not pinned: cfg['server_id'] = sid; save_json(CFG_FILE, cfg)
+    SRV_LAST['code'] = ''
+    return True, ''
+
+
 def server_check():
+    share_connect()                                                                   # the connection can be lost (sleep, network): the folder is unlocked again
+    if _crypto_on(): return _server_check_crypto()
+    if _crypto_ok() and not os.path.exists(_users_file()) and os.path.isdir(os.path.dirname(_users_file())) and not cfg.get('server_id'): return True, ''      # a new folder: the first sign-up makes it
     """-> (ok, message). The registered server folder must be reachable AND must be the same server this PC was registered with (id kept inside users.json).
     If it cannot be reached, nothing else is used instead: no other folder, no sign-in. Messages never contain the folder name (see server_check.log)."""
     pinned, p = cfg.get('server_id', ''), _users_file()
@@ -418,12 +962,13 @@ def server_check():
 
 def server_follow_move():
     """The Admin moved the server folder -> this PC switches to the new place by itself (only if it is the same server). True when it switched."""
-    try: m = (users_read().get('settings') or {}).get('moved_to') or {}
+    try:
+        m = ((keys_read() or {}).get('moved_to') if _crypto_on() else (users_read().get('settings') or {}).get('moved_to')) or {}
     except Exception: return False
     path = str(m.get('path', '')).strip()
     if not path or os.path.normcase(os.path.normpath(path)) == os.path.normcase(os.path.normpath(shared_dir())): return False
     if not cfg.get('server_id') or folder_server_id(path) != cfg.get('server_id'): return False
-    set_shared_dir(path); log(f'Server folder changed by the Admin - now: {path}'); return True
+    set_shared_dir(path); _KEYS_SEEN[0] = False; log(f'Server folder changed by the Admin - now: {path}'); return True
 
 
 def server_follow_all():
@@ -2285,16 +2830,31 @@ lbl(_dr, 'Server folder', fg=INK, font=FB, width=14, anchor='w').pack(side='left
 _de = ttk.Entry(_dr, textvariable=us_dir_v); _de.pack(side='left', fill='x', expand=True, padx=(0, 8)); ADMIN_W.add(str(_de))
 ttk.Button(_dr, text='Browse', command=lambda: choose_shared_dir()).pack(side='right')
 ttk.Button(_dr, text='Save & connect', style='Primary.TButton', command=lambda: ui_dir_apply()).pack(side='right', padx=(0, 6))
+us_acc_v, us_pwd_v = tk.StringVar(), tk.StringVar()
+_ar = tk.Frame(l1, bg='white'); _ar.pack(fill='x', pady=(0, 6))
+lbl(_ar, 'Folder account', fg=INK, font=FB, width=14, anchor='w').pack(side='left')
+_ae = ttk.Entry(_ar, textvariable=us_acc_v, width=26); _ae.pack(side='left', padx=(0, 10)); ADMIN_W.add(str(_ae))
+lbl(_ar, 'Password', fg=INK, font=FB, anchor='w').pack(side='left', padx=(0, 6))
+_ape = ttk.Entry(_ar, textvariable=us_pwd_v, width=22, show='*'); _ape.pack(side='left'); ADMIN_W.add(str(_ape))
+us_enc_v = tk.StringVar()
+tk.Label(l1, textvariable=us_enc_v, bg='white', fg=MUTED, font=('Segoe UI', 9, 'bold'), anchor='w').pack(anchor='w', pady=(0, 6))
 us_prot_v = tk.StringVar()
 _pr = tk.Frame(l1, bg='white'); _pr.pack(fill='x', pady=(0, 6))
 _pb = ttk.Button(_pr, text='Set / change protection password', command=lambda: ui_prot_set()); _pb.pack(side='left'); ADMIN_W.add(str(_pb))
 tk.Label(_pr, textvariable=us_prot_v, bg='white', fg=MUTED, font=('Segoe UI', 9)).pack(side='left', padx=10)
 _sr_ = ttk.Button(l1, text='Create setup for another PC', command=lambda: create_setup_package()); _sr_.pack(anchor='w', pady=(0, 8)); ADMIN_W.add(str(_sr_))
-note(l1, 'Type the path of the shared folder on the server, e.g.  \\\\SERVER\\LeaveUploaderData  (or the folder of a mapped drive), then press Save & connect. For another PC press "Create setup for another PC": the Admin gives that setup to the user, so nobody types the path.').pack(anchor='w', pady=(0, 6))
+note(l1, 'Folder account + password: when the folder on the server is locked (only one Windows account may enter), type that account here. The exe logs in with it by itself every time, so nobody types a folder password; the setup for another PC carries it. Empty = the Windows login of the PC is used. Folder path: type the path of the shared folder on the server, e.g.  \\\\SERVER\\LeaveUploaderData  (or the folder of a mapped drive), then press Save & connect. For another PC press "Create setup for another PC": the Admin gives that setup to the user, so nobody types the path.').pack(anchor='w', pady=(0, 6))
 tk.Label(l1, textvariable=us_msg, bg='white', fg=ERROR_RED, font=('Segoe UI', 9), anchor='w', justify='left', wraplength=900).pack(anchor='w')
 pend_box = tk.Frame(l1, bg='white'); pend_box.pack(fill='x')
 tk.Frame(l1, bg=LINE, height=1).pack(fill='x', pady=8)
 list_box = tk.Frame(l1, bg='white'); list_box.pack(fill='x')
+
+
+def enc_status():
+    """One line for the Users panel: is the data folder encrypted?"""
+    if _crypto_on(): return 'Data folder: ENCRYPTED - every user opens it with his own password.'
+    if _crypto_ok(): return 'Data folder: not encrypted yet - everything is encrypted when the Admin signs in.'
+    return "Data folder: NOT encrypted - this exe has no 'cryptography' package (rebuild the exe with it, see README)."
 
 
 def choose_shared_dir(parent=None):
@@ -2305,8 +2865,8 @@ def choose_shared_dir(parent=None):
 
 def ui_dir_apply():
     if not SESSION.get('admin'): messagebox.showinfo('Server folder', 'Only the Admin can change the server folder.', parent=root); us_dir_v.set(shared_dir()); return
-    ok, msg = shared_apply(us_dir_v.get())
-    if ok: log(f'Server folder: {shared_dir()}'); users_refresh(); messagebox.showinfo('Server folder', msg, parent=root)
+    ok, msg = shared_apply(us_dir_v.get(), us_acc_v.get(), us_pwd_v.get())
+    if ok: us_pwd_v.set(''); log(f'Server folder: {shared_dir()}'); users_refresh(); messagebox.showinfo('Server folder', msg, parent=root)
     else: messagebox.showerror('Server folder', msg, parent=root)
 
 
@@ -2331,7 +2891,7 @@ def create_setup_package():
     if not out: return
     try:
         folder = os.path.join(out, 'LeaveUploader_Setup'); os.makedirs(folder, exist_ok=True)
-        save_json(os.path.join(folder, 'LeaveUploader_Setup.lus'), {'type': 'LeaveUploaderSetup', 'server_folder': shared_dir(), 'server_id': cfg.get('server_id', ''), 'created_by': SESSION.get('id', ''), 'created_on': _now()})
+        save_json(os.path.join(folder, 'LeaveUploader_Setup.lus'), {'type': 'LeaveUploaderSetup', 'server_folder': shared_dir(), 'share_user': share_login()[0], 'share_pw': cfg.get('share_pw', '') or (_obf(SHARE_PASS_DEFAULT, True) if SHARE_PASS_DEFAULT else ''), 'server_id': cfg.get('server_id', ''), 'created_by': SESSION.get('id', ''), 'created_on': _now()})
         if getattr(sys, 'frozen', False):
             name = os.path.basename(sys.executable); shutil.copy2(sys.executable, os.path.join(folder, name))
             if LP_ICO and os.path.exists(LP_ICO): shutil.copy2(LP_ICO, os.path.join(folder, 'LeaveUploader.ico'))          # the logo of the desktop shortcut
@@ -2370,7 +2930,7 @@ def ui_reset(uid):
 def users_refresh():
     for f in (pend_box, list_box):
         for c in f.winfo_children(): c.destroy()
-    us_dir_v.set(shared_dir())
+    us_dir_v.set(shared_dir()); us_acc_v.set(share_login()[0]); us_enc_v.set(enc_status())
     try: us_prot_v.set('Protection password: ' + ('set' if prot_info() else 'NOT set - set it now'))
     except Exception: us_prot_v.set('')
     if not SESSION.get('admin'):
@@ -4930,21 +5490,55 @@ ACT_STATE = {'busy': False}
 def act_file(): return os.path.join(shared_dir(), 'activity.jsonl')
 
 
+def _act_marker(): return os.path.join(shared_dir(), '.act_sealed')
+
+
+def _act_marker(): return os.path.join(shared_dir(), '.act_sealed')
+
+
 def act_write(recs):
     if not recs: return
     p = act_file()
+    if _crypto_on():
+        if not CRY['dk']: raise NeedSignIn('Sign in first.')
+        lines = ''.join(json.dumps(dict(zip(('n', 'c'), _enc(CRY['dk'], json.dumps(r, ensure_ascii=False).encode('utf-8'))))) + '\n' for r in recs)
+        with _FLock(p):
+            with open(p, 'a', encoding='utf-8') as f: f.write(lines)
+        return
     with _FLock(p):
-        with open(p, 'a', encoding='utf-8') as f: f.write(''.join(json.dumps(r, ensure_ascii=False) + '\n' for r in recs))
+        if not os.path.exists(_act_marker()):                                          # first sealed write: the older records are signed once, so nothing of the history is lost
+            old = []
+            try:
+                with open(p, encoding='utf-8') as f:
+                    for ln in f:
+                        try: old.append(json.loads(ln))
+                        except ValueError: pass
+            except OSError: pass
+            if old:
+                with open(p, 'w', encoding='utf-8') as f: f.write(''.join(json.dumps({**{k: v for k, v in r.items() if k != '_s'}, '_s': _seal_of({k: v for k, v in r.items() if k != '_s'})}, ensure_ascii=False) + '\n' for r in old))
+            try: open(_act_marker(), 'w').close()
+            except OSError: pass
+        with open(p, 'a', encoding='utf-8') as f: f.write(''.join(json.dumps({**r, '_s': _seal_of(r)}, ensure_ascii=False) + '\n' for r in recs))
 
 
 def act_read():
-    out = []
+    out, bad = [], 0
+    crypto = _crypto_on()
+    if crypto and not CRY['dk']: raise NeedSignIn('Sign in first.')
     try:
         with open(act_file(), encoding='utf-8') as f:
             for ln in f:
-                try: out.append(json.loads(ln))
-                except ValueError: pass
+                try: r = json.loads(ln)
+                except ValueError: continue
+                if crypto:
+                    try: r = json.loads(_dec(CRY['dk'], r['n'], r['c']).decode('utf-8'))
+                    except Exception: bad += 1; continue                               # a line that is not encrypted with the data key (typed / changed by hand) is not shown
+                else:
+                    sig = r.pop('_s', None)
+                    if os.path.exists(_act_marker()) and (sig is None or not hmac.compare_digest(str(sig), _seal_of(r))): bad += 1; continue
+                out.append(r)
     except OSError: pass
+    if bad: _tamper_note(act_file(), f'{bad} activity line(s) were not valid and were ignored')
     return out
 
 
@@ -5073,23 +5667,54 @@ LSR = {'tried': 0.0}
 def lsr_state_file(): return os.path.join(shared_dir(), 'mail_state.json')
 
 
+def _mail_load(p):
+    d = load_json(p, {})
+    if isinstance(d, dict) and 'c' in d and 'n' in d and CRY['dk']:
+        try: return json.loads(_dec(CRY['dk'], d['n'], d['c']).decode('utf-8'))
+        except Exception: return {}
+    return d if isinstance(d, dict) and 'c' not in d else {}
+
+
+def _mail_save(p, s):
+    if _crypto_on() and CRY['dk']:
+        n, c = _enc(CRY['dk'], json.dumps(s, ensure_ascii=False).encode('utf-8')); save_json(p, {'v': 2, 'n': n, 'c': c})
+    else: save_json(p, s)
+
+
 def lsr_claim():
     """True for ONE PC per day: when several PCs run the exe only one of them sends the daily Leave Status Report."""
     p, today = lsr_state_file(), date.today().isoformat()
     with _FLock(p):
-        s = load_json(p, {})
+        s = _mail_load(p)
         if s.get('lsr_last') == today: return False
         if s.get('lsr_claim_day') == today and time.time() - float(s.get('lsr_claim_ts', 0)) < 900: return False
-        s.update(lsr_claim_day=today, lsr_claim_ts=time.time(), lsr_claim_pc=socket.gethostname()); save_json(p, s)
+        s.update(lsr_claim_day=today, lsr_claim_ts=time.time(), lsr_claim_pc=socket.gethostname()); _mail_save(p, s)
     return True
 
 
 def lsr_done(ok):
     p = lsr_state_file()
     with _FLock(p):
-        s = load_json(p, {})
+        s = _mail_load(p)
         if ok: s['lsr_last'] = date.today().isoformat()
-        s['lsr_claim_ts'] = 0; save_json(p, s)
+        s['lsr_claim_ts'] = 0; _mail_save(p, s)
+
+
+def data_backup_attach():
+    """The Data files of the server folder as ONE zip for the daily e-mail (keys.json first): if the folder is ever deleted this mail is the copy.
+    The files are encrypted - the zip can only be opened with a user password / the recovery key, so it is safe in a mailbox. -> ([(name, bytes)], text for the mail body)"""
+    import zipfile
+    if not _crypto_on(): return [], '\nData backup: not attached (the data folder is not encrypted yet).\n'
+    base, buf, skipped = shared_dir(), io.BytesIO(), []
+    with zipfile.ZipFile(buf, 'w', zipfile.ZIP_DEFLATED) as z:
+        for fn in ('keys.json', 'keys.json.bak', 'users.json', 'users.json.bak', 'mail_state.json', 'activity.jsonl'):
+            f = os.path.join(base, fn)
+            if not os.path.exists(f): continue
+            if fn == 'activity.jsonl' and os.path.getsize(f) > 12 * 1024 * 1024: skipped.append(fn); continue          # too big for a mail: the file backup of the Data folder covers it
+            z.write(f, fn)
+    data = buf.getvalue()
+    if len(data) > 18 * 1024 * 1024: return [], '\nData backup: not attached (too big for e-mail).\n'
+    return [(f'LeaveUploader_Data_Backup_{date.today():%Y%m%d}.zip', data)], '\nData backup (encrypted) is attached: keys.json, users and mail state' + (' (activity.jsonl was too big - back it up from the folder).' if skipped else ', activity records.') + '\nKeep this mail: it is the copy if the Data folder is ever deleted.\n'
 
 
 def lsr_send(auto=False):
@@ -5101,7 +5726,10 @@ def lsr_send(auto=False):
     body = f'Leave Status Report  {d1:%d-%b-%Y} ~ {d2:%d-%b-%Y}\n\nTotal records: {len(rows)}\n' + ''.join(f'  {c}: {n}\n' for c, n in cnt.items())
     body += '\nThe complete record file is attached (every user, every record of the period).\n' + ('' if rows else 'There are no records in this period yet.\n')
     ra, rt = report_attach(); body += rt                                              # + the last available Work Hour and Leave Balance report
-    send_mail(f'Leave Status Report ({d1:%d-%b-%Y} ~ {d2:%d-%b-%Y})', body, [(name, open(fp, 'rb').read())] + ra)
+    try: da, dt = data_backup_attach()                                                 # + the encrypted Data files (keys.json ...) = the off-site backup
+    except Exception as e: da, dt = [], f'\nData backup: not attached ({e})\n'
+    body += dt
+    send_mail(f'Leave Status Report ({d1:%d-%b-%Y} ~ {d2:%d-%b-%Y})', body, [(name, open(fp, 'rb').read())] + ra + da)
     return len(rows)
 
 
@@ -5704,10 +6332,15 @@ def server_folder_dialog(parent=None, skip_key=False, relink=False):
     tk.Label(win, text='Server folder', font=('Segoe UI', 12, 'bold'), fg=INK, bg='white').pack(anchor='w', padx=22, pady=(16, 2))
     tk.Label(win, text='Path of the shared folder on the server, e.g.  \\\\\\\\SERVER\\\\LeaveUploaderData', font=('Segoe UI', 9), fg=MUTED, bg='white').pack(anchor='w', padx=22, pady=(0, 8))
     e = ttk.Entry(win, textvariable=v, width=48, font=('Segoe UI', 10)); e.pack(padx=22, pady=(0, 6))
+    au, ap = tk.StringVar(value=share_login()[0]), tk.StringVar()
+    tk.Label(win, text='Folder account (the Windows account that is allowed into the folder) - empty = the Windows login of this PC', font=('Segoe UI', 9), fg=MUTED, bg='white').pack(anchor='w', padx=22, pady=(4, 2))
+    ttk.Entry(win, textvariable=au, width=48, font=('Segoe UI', 10)).pack(padx=22, pady=(0, 4))
+    tk.Label(win, text='Password of the folder account (empty = keep the saved one)', font=('Segoe UI', 9), fg=MUTED, bg='white').pack(anchor='w', padx=22, pady=(2, 2))
+    ttk.Entry(win, textvariable=ap, width=48, show='*', font=('Segoe UI', 10)).pack(padx=22, pady=(0, 6))
 
     def go(_e=None):
         old_pin = cfg.pop('server_id', None) if relink else None                      # relink: the registered folder has no user list any more -> register the folder again
-        ok, msg = shared_apply(v.get())
+        ok, msg = shared_apply(v.get(), au.get(), ap.get())
         if not ok and old_pin: cfg['server_id'] = old_pin; save_json(CFG_FILE, cfg)
         if ok: res['ok'] = True; win.destroy(); messagebox.showinfo('Server folder', msg, parent=parent)
         else: messagebox.showerror('Server folder', msg, parent=win)
@@ -5721,10 +6354,25 @@ def server_folder_dialog(parent=None, skip_key=False, relink=False):
     _center(win, parent); win.grab_set(); e.focus_set(); root.wait_window(win); return res['ok']
 
 
+def admin_recover_dialog(parent):
+    """Admin forgot the password (encrypted data): User ID + RECOVERY KEY + a new password."""
+    uid = simpledialog.askstring('Forgot Admin password', 'Admin User ID (ST.xxxxx)', parent=parent)
+    if not uid: return
+    rk = simpledialog.askstring('Forgot Admin password', 'RECOVERY KEY (shown once when the data was encrypted)', parent=parent)
+    if not rk: return
+    p1 = simpledialog.askstring('Forgot Admin password', 'New password (at least 4 characters)', show='*', parent=parent)
+    if not p1 or len(nz(p1)) < 4: return
+    if simpledialog.askstring('Forgot Admin password', 'Confirm the new password', show='*', parent=parent) != p1: messagebox.showwarning('Forgot Admin password', 'The two passwords are different.', parent=parent); return
+    try: ok, msg = admin_recover(uid_norm(uid), rk, nz(p1))
+    except Exception as e: ok, msg = False, f'Error: {e}'
+    (messagebox.showinfo if ok else messagebox.showerror)('Forgot Admin password', msg, parent=parent)
+
+
 def decibel_login_gate():
     """Sign-in window shown when the exe opens. Users sign up here, the Admin approves them (Sourcing > Login); the same sign-in then works on every PC that uses the shared data folder."""
     if not LOGIN_REQUIRED: return True                                           # (kept for testing only - the release has LOGIN_REQUIRED = True)
-    problem = setup_import()
+    share_connect()
+    problem = setup_import() or auto_link()
     if not shared_is_set(): problem = 'This PC is not set up yet. Ask the Admin for the setup (Install.bat / LeaveUploader_Setup.lus) and run it.'
     else:
         server_follow_all()                                                       # the Admin moved the server folder -> follow it
@@ -5768,14 +6416,16 @@ def decibel_login_gate():
         if not u or not p: err.set('Enter the User ID and the Password'); return
         _ok, _m = server_check()                                                 # the registered server folder must be reachable - no other folder, no sign-in without it
         if not _ok: err.set(_m); return
-        d = users_read(); rec = d['users'].get(ukey(u))
-        if rec is None: err.set(f'The User ID \"{u}\" is not registered. Press \"Sign up\" - the Admin has to approve it.'); return
-        is_adm = rec.get('role') == 'admin'; ok = _pw_ok(rec, p)
-        if not ok and is_adm and (check_password(p) or check_master(p)): ok = True       # way back in if the Admin password is forgotten: the program password
-        if not ok:
+        rec, why, note = users_signin(u, p)
+        if rec is None:
+            if why == 'unknown': err.set(f'The User ID \"{u}\" is not registered. Press \"Sign up\" - the Admin has to approve it.'); return
+            if why == 'pending': err.set('Your sign-up request is still waiting for the Admin. Try again after the Admin approved it.'); return
+            if why == 'rejected': err.set('Your sign-up request was rejected by the Admin. You can Sign up again or ask the Admin.'); return
             tries[0] += 1
             if tries[0] >= 5: win.destroy(); return                              # 5 wrong tries: the program closes
-            err.set(f'Wrong password for {rec["id"]}  ({5 - tries[0]} tries left).'); pw.set(''); e2.focus_set(); return
+            err.set(f'Wrong password for {u}  ({5 - tries[0]} tries left).'); pw.set(''); e2.focus_set(); return
+        is_adm = rec.get('role') == 'admin'
+        if note: messagebox.showinfo('Recovery key', note, parent=win)
         if rec.get('status') == 'pending': err.set('Your sign-up request is still waiting for the Admin. Try again after the Admin approved it.'); return
         if rec.get('status') == 'rejected': err.set('Your sign-up request was rejected by the Admin. You can Sign up again or ask the Admin.'); return
         if not is_adm and not rec.get('active', True): err.set('This user is switched off by the Admin (Active is not ticked)'); return
@@ -5801,6 +6451,7 @@ def decibel_login_gate():
     ttk.Button(lk, text='Change password', command=lambda: None if need_dir() else change_pw_dialog(win, uid_norm(uid.get()) if uid_ok(uid_norm(uid.get())) else '')).pack(side='left', padx=8)
     tk.Label(win, text='New here? Press Sign up. The Admin approves your request, then you can sign in on any PC.', font=('Segoe UI', 9), fg=MUTED, bg=BG).pack(pady=(14, 0))
     if not shared_is_set() or SRV_LAST['code'] == 'S2': ttk.Button(win, text='Admin setup', command=lambda: (server_folder_dialog(win, relink=SRV_LAST['code'] == 'S2'), err.set(''))).pack(pady=(14, 0))     # only while the PC is not connected; needs the reset key
+    ttk.Button(win, text='Forgot Admin password', command=lambda: admin_recover_dialog(win)).pack(pady=(6, 0))
     win.bind('<Return>', go); win.bind('<Escape>', lambda _e: win.destroy()); win.protocol('WM_DELETE_WINDOW', win.destroy)
     win.lift(); win.attributes('-topmost', True); win.after(300, lambda: win.attributes('-topmost', False)); win.after(100, lambda: set_win_icon(win)); win.grab_set(); e1.focus_force()
     root.wait_window(win)
@@ -5810,7 +6461,7 @@ def decibel_login_gate():
 root.protocol('WM_DELETE_WINDOW', lambda: (root.iconify(), log('The window cannot be closed - it was minimized. To exit use the Exit button (password).')))
 if decibel_login_gate():
     root.deiconify(); set_lock(True); set_win_icon(root); root.after(600, lambda: set_win_icon(root)); users_refresh(); root.after(1500, session_watch)
-    settings_startup(); fix_shortcut_icons()
+    settings_startup(); fix_shortcut_icons(); setup_this_pc()
     for _fn in (status_loop, mail_loop, reports_loop, settings_watch): threading.Thread(target=_fn, daemon=True).start()
     load_cached_list()
     poll(); root.mainloop()
@@ -5831,3 +6482,8 @@ else:
 # build 2026-12-11 (CPL Admin ID is kept in the shared user file: the Admin sets it once, every PC uses it; only the signed-in Admin can change it)
 # build 2026-12-12 (CPL remarks: OT Date, OT Hours, CPL Against Off Day / Extra Duty; 'CPL already availed against this OT' + second CPL on the same date only for an Off Day with 14:00+ hours; Download Rejection Report)
 # build 2026-12-12 (Sign Out button in the header: back to the sign-in page, the screen is cleared, another user can sign in)
+# build 2026-12-19 (access folder: the exe finds its Data folder by itself, this PC is set up once from it; users.json + activity are signed, a changed file is refused and the last good copy comes back, daily Backup folder)
+# build 2026-12-21 (ENCRYPTED data folder: AES-256-GCM, the data key is locked per user with HIS password; new users get access through the Admin's approval; recovery key for the Admin; older data is encrypted when the Admin signs in)
+# build 2026-12-21 (daily e-mail: the encrypted Data files (keys.json, users, mail state, activity) are attached as LeaveUploader_Data_Backup_<date>.zip)
+# build 2026-12-21 (locked folder: the exe logs in to the share with the folder account by itself; the account is set in Admin setup / Users panel and goes into the setup file)
+# build 2026-12-21 (Users panel shows whether the data folder is encrypted)
