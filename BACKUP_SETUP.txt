@@ -1,36 +1,44 @@
-BACKUP + AUTO-RESTORE + ADMIN-FIRST  (Account 1: timeofficetimeoffice35-gif)
-==========================================================================
+BACKUP (PC 2) + ENCRYPTION  -  sirf Account 1 ki Decibel repo (exe / Account 2 ko kuch nahi badalna)
+=======================================================================================================
 
-Ye files sirf Account 1 (Time Office) ki Decibel repo mein upload hoti hain.
-Account 2 ka exe / loader.py / requirements.txt NAHI badalna - exe pehle jesa chalega.
+Is repo mein 2 files badalni hain:
+   enroll_sync.py     (replace)
+   BACKUP_SETUP.txt   (replace - yehi file)
 
-Kya naya hai (enroll_sync.py)
- 1. Data files (users.json, keys.json, mail_state.json, activity.jsonl) ka auto backup
-    Account 1 ki PRIVATE repo "Decibel-Backup" mein (Data folder).
- 2. Koi file haath se badle, delete ho ya poora folder delete ho -> GitHub backup se khud wapas.
- 3. Jab tak is PC par Admin sign in na kare, koi user sign in nahi kar sakta.
- 4. Decibel ka hard-coded password code se hata diya gaya hai.
+PEHLE (ek dafa)
+  1. Chaaron PCs par exe band karein.
+  2. Z:\Apprentice\Data folder ki ek COPY kisi mehfooz jagah rakhein.
+  3. Decibel ka purana password badlein (purani commits mein public tha).
 
-Ek dafa setup
- A. Decibel ka purana password abhi BADLEIN (purani commits mein public tha).
- B. Z:\Apprentice\Data ki copy mehfooz rakhein.
- C. Account 1 mein nayi repo banayein: Decibel-Backup  -> PRIVATE (public NAHI).
- D. Settings > Developer settings > Fine-grained tokens:
-      Repository access: sirf Decibel-Backup
-      Permission: Contents = Read and write
-      Expiry: 1 saal (khatam hone se pehle naya banayen)
- E. Har PC par  %APPDATA%\EnrollSync\backup.json  banayein:
-      {"repo": "timeofficetimeoffice35-gif/Decibel-Backup", "token": "github_pat_...."}
-    (is file ko read-only kar dein; token code mein / public repo mein KABHI na likhein)
- F. Is folder ki files Decibel repo mein upload karein (enroll_sync.py replace).
-    Pages 1-2 minute mein update ho jata hai; exe agli start par naya code le leta hai.
+PC 2 par
+  4. D:\EnrollBackup folder banayen.
+  5. Folder > Properties > Sharing > Advanced Sharing > Share this folder.
+       Share name: EnrollBackup$   ($ lagane se network list mein nazar nahi aata)
+       Permissions: sirf wo Windows account jis se PCs chalte hain -> Change (Read + Write). Everyone hata dein.
+     Security tab mein bhi usi account ko Modify den.
+  6. Agar PC 2 ka login alag hai to har PC par ek dafa (CMD):
+       cmdkey /add:PC2-NAAM /user:PC2-NAAM\ACCOUNT /pass:PASSWORD
 
-Pehli dafa
- - Pehle EK PC par chalayen. Admin sign in kare. GitHub Decibel-Backup > Data mein files aani chahiye.
- - Phir baqi PCs par backup.json rakhein.
+GitHub par
+  7. enroll_sync.py replace karein, Actions "Publish code to Pages" green hone dein (1-2 minute).
 
-Band karne ka tareeqa (pehle jesa)
- - Decibel repo se enroll_sync.py delete / rename karein -> sab exe disable.
+Pehli start
+  8. SIRF Admin wale PC par exe chalayen aur Admin sign in kare.
+     Data folder 100% encrypt hota hai aur RECOVERY KEY ek dafa dikhti hai - usay likh kar mehfooz rakhein.
+  9. Admin: Sourcing > Login > "Backup" box:
+       Backup folder : Search PCs / Browse se PC 2 ka share chunein (ya \\PC2-NAAM\EnrollBackup$ likhein)
+       Snapshot every: kitne minute baad dated copy chahiye (1 - 1440)
+       keep          : kitne din purani copies rakhni hain
+       "Save backup settings" dabayein (pehle folder test hota hai), phir "Back up now".
+ 10. Baqi PCs par exe chalayen. Settings Admin ki taraf se khud aa jati hain.
 
-Note: Encryption (cryptography) wala hissa alag hai, us ke liye exe dobara banana parta hai
-(Account 2). Is package ke liye zaroori nahi.
+Kya hota hai
+  - Program jo bhi file badalta hai uski copy foran PC 2 ke Data folder mein jati hai.
+  - Koi haath se file badle ya delete kare (ya poora folder) -> 15 second ke andar last saved copy wapas.
+  - Har N minute baad (agar kuch badla ho) poore data folder ki dated copy: PC2\EnrollBackup\Snapshots\2026-12-22_1030 ...
+  - Jab tak is PC par Admin sign in na kare, koi user sign in nahi kar sakta.
+  - Admin ke ilawa baqi users ko sirf Dashboard dikhta hai (Sourcing tab nahi).
+  - Daily Leave Status Report email: pehle jaisa poora leave record + data folder ki SAARI files (zip).
+
+Wapas lana (restore)
+  - Poori file: PC2\EnrollBackup\Data (latest) ya Snapshots\<tareekh> se Z:\...\Data mein copy karein.
