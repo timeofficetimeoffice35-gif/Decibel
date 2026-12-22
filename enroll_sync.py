@@ -75,7 +75,7 @@ def _default_machines():
 
 
 cfg = {'port': 4370, 'comm_key': 0, 'interval': 60, 'machines': None,
-       'list_url': 'https://mydecibel.com/EDM/Originate.aspx?AR=none&ReportIndex=278', 'login_url': 'https://bpo.mydecibel.com/login.aspx', 'list_min': 60, 'del_leavers': False, 'dc_user': 'ST.404473', 'dc_pass': 'Ahmed!@4190',
+       'list_url': 'https://mydecibel.com/EDM/Originate.aspx?AR=none&ReportIndex=278', 'login_url': 'https://bpo.mydecibel.com/login.aspx', 'list_min': 60, 'del_leavers': False, 'dc_user': 'ST.404473', 'dc_pass': '',
        'backup_dir': '', 'wh_url': 'https://mydecibel.com/TMS/OriginateAt02.aspx?AR=none&ReportIndex=846', 'lb_url': 'https://mydecibel.com/TMS/OriginateAt02.aspx?AR=none&ReportIndex=39',
        'dash_box': 'td.timeoffice@servis.com', 'dash_sec': 60, 'dash_days': 7, 'rep_dir': '', 'rep_auto': True, 'rep_min': 60,
        'mail_on': True, 'mail_to': '', 'mail_server': 'smtp.gmail.com', 'mail_port': 587, 'mail_user': '', 'mail_pass': '', 'mail_time': '20:00', 'mail_last': ''}
@@ -84,7 +84,7 @@ if 'reportindex=1839' in str(cfg.get('list_url', '')).lower(): cfg['list_url'] =
 cfg['list_url'] = cfg.get('list_url', '').replace('CustomAttendanceReport.aspx?&ReportIndex', 'CustomAttendanceReport.aspx?ReportIndex')   # old saved link -> link of the steps file
 for _k, _v in (('wh_url', 'https://mydecibel.com/TMS/OriginateAt02.aspx?AR=none&ReportIndex=846'), ('lb_url', 'https://mydecibel.com/TMS/OriginateAt02.aspx?AR=none&ReportIndex=39')):
     if not str(cfg.get(_k, '')).strip(): cfg[_k] = _v                                  # saved empty by the older version -> the real link
-if not cfg.get('dc_user') or not cfg.get('dc_pass'): cfg['dc_user'], cfg['dc_pass'] = 'ST.404473', 'Ahmed!@4190'                   # User ID / Password of step 2
+if not cfg.get('dc_user') or not cfg.get('dc_pass'): cfg['dc_user'], cfg['dc_pass'] = 'ST.404473', ''                   # User ID / Password of step 2
 if not cfg.get('machines'):                                                   # first run, or settings of the older version (fixed IN / OUT rows)
     old, ms = cfg.get('rows') or {}, []
     for m in _default_machines():
@@ -6482,11 +6482,158 @@ def decibel_login_gate():
     return res['ok']
 
 
+# ===== GitHub backup / auto-restore and Admin-first sign-in =====
+GH_FILES = ('users.json', 'keys.json', 'mail_state.json')
+GH_PENDING = set()
+
+
+def _gitsha(b): return hashlib.sha1(b'blob %d\0' % len(b) + b).hexdigest()
+
+
+def gh_call(url, accept='application/vnd.github.object+json', body=None, method='GET'):
+    conf = load_json(os.path.join(APP, 'backup.json'), {})
+    head = {'Authorization': 'Bearer ' + conf['token'], 'Accept': accept, 'User-Agent': 'EnrollSync'}
+    data = json.dumps(body).encode() if body else None
+    with urllib.request.urlopen(urllib.request.Request(url, data, head, method=method), timeout=60) as r:
+        return r.read()
+
+
+def gh_url(name): return f"https://api.github.com/repos/{load_json(os.path.join(APP, 'backup.json'), {})['repo']}/contents/Data/{name}"
+
+
+def gh_meta(name):
+    try: return json.loads(gh_call(gh_url(name)))
+    except urllib.error.HTTPError as e:
+        if e.code == 404: return None
+        raise
+
+
+def gh_put(name, data):
+    meta = gh_meta(name)
+    body = {'message': f'{socket.gethostname()} {name}', 'content': base64.b64encode(data).decode()}
+    if meta: body['sha'] = meta['sha']
+    gh_call(gh_url(name), body=body, method='PUT')
+
+
+def gh_push(name):
+    try:
+        with open(os.path.join(shared_dir(), name), 'rb') as f: gh_put(name, f.read())
+        GH_PENDING.discard(name)
+    except Exception as e:
+        GH_PENDING.add(name); log(f'GitHub backup of {name} pending: {e}')
+
+
+def _gh_read(path):
+    try:
+        with open(path, 'rb') as f: return f.read()
+    except OSError: return None
+
+
+def gh_check(name):
+    path = os.path.join(shared_dir(), name)
+    if name in GH_PENDING: return gh_push(name)
+    meta = gh_meta(name)
+    local = _gh_read(path)
+    if meta is None:
+        if local is not None: gh_put(name, local)          # pehli dafa: backup bana do
+        return
+    if local is not None and _gitsha(local) == meta['sha']: return
+    time.sleep(10)                                         # app ki apni likhai ko push hone ka waqt
+    local, meta = _gh_read(path), gh_meta(name)
+    if name in GH_PENDING or (local is not None and _gitsha(local) == meta['sha']): return
+    remote = gh_call(gh_url(name), 'application/vnd.github.raw+json')
+    with _FLock(path):
+        with open(path + '.tmp', 'wb') as f: f.write(remote)
+        os.replace(path + '.tmp', path)
+    log(f'{name} was changed outside the app - restored from GitHub')
+
+
+def gh_activity():
+    name = 'activity.jsonl'; path = os.path.join(shared_dir(), name)
+    meta = gh_meta(name)
+    remote = gh_call(gh_url(name), 'application/vnd.github.raw+json').splitlines() if meta else []
+    with _FLock(path):
+        local = (_gh_read(path) or b'').splitlines()
+        seen = set(remote)
+        merged = remote + [l for l in local if l.strip() and l not in seen]     # delete hui lines wapas aa jati hain
+        if merged != local:
+            with open(path + '.tmp', 'wb') as f: f.write(b'\n'.join(merged) + b'\n')
+            os.replace(path + '.tmp', path)
+    if merged != remote: gh_put(name, b'\n'.join(merged) + b'\n')
+
+
+def _gh_hook(fn_name, pick):
+    orig = globals()[fn_name]
+    def wrapped(*a, **k):
+        r = orig(*a, **k)
+        try: name = pick(*a)
+        except Exception: name = None
+        if name in GH_FILES: threading.Thread(target=gh_push, args=(name,), daemon=True).start()
+        return r
+    globals()[fn_name] = wrapped
+
+
+_gh_hook('_write_file', lambda p, d: os.path.basename(p))
+_gh_hook('_keys_write', lambda k: 'keys.json')
+_gh_hook('_mail_save', lambda p, s: os.path.basename(p))
+
+
+def gh_guard_loop():
+    while True:
+        if os.path.isfile(os.path.join(APP, 'backup.json')):
+            for n in GH_FILES:
+                try: gh_check(n)
+                except Exception as e: log(f'GitHub check {n}: {e}')
+            try: gh_activity()
+            except Exception as e: log(f'GitHub activity: {e}')
+        time.sleep(60)
+
+
+GH_SEEN = set()
+
+
+def gh_restore_missing(startup=False):
+    for n in ('keys.json', 'users.json', 'mail_state.json', 'activity.jsonl'):     # keys.json pehle
+        path = os.path.join(shared_dir(), n)                  # shared_dir() folder dobara bana deta hai
+        if os.path.isfile(path): GH_SEEN.add(n); continue
+        if not startup and n not in GH_SEEN: continue
+        try:
+            if gh_meta(n) is None: continue
+            data = gh_call(gh_url(n), 'application/vnd.github.raw+json')
+            with open(path + '.tmp', 'wb') as f: f.write(data)
+            os.replace(path + '.tmp', path); GH_SEEN.add(n)
+            log(f'{n} was missing - restored from GitHub')
+        except Exception as e: log(f'restore {n}: {e}')
+
+
+def gh_missing_loop():
+    while True:
+        time.sleep(5)
+        if os.path.isfile(os.path.join(APP, 'backup.json')): gh_restore_missing()
+
+
+ADMIN_SEEN = [False]
+_users_signin_orig = users_signin
+
+
+def users_signin(uid, pw):
+    rec, why, note = _users_signin_orig(uid, pw)
+    if rec is not None and rec.get('status') == 'approved':
+        if rec.get('role') == 'admin': ADMIN_SEEN[0] = True
+        elif not ADMIN_SEEN[0]:
+            CRY['dk'] = None                                   # data key band, user andar nahi ja sakta
+            raise RuntimeError('Is PC par pehle Admin sign in kare. Admin ke sign in karne ke baad aap sign in kar sakte hain.')
+    return rec, why, note
+
+
 root.protocol('WM_DELETE_WINDOW', lambda: (root.iconify(), log('The window cannot be closed - it was minimized. To exit use the Exit button (password).')))
+try:
+    if os.path.isfile(os.path.join(APP, 'backup.json')): share_connect(); gh_restore_missing(True)       # files / folder deleted -> GitHub se wapas
+except Exception as _e: log(f'startup restore: {_e}')
 if decibel_login_gate():
     root.deiconify(); set_lock(True); set_win_icon(root); root.after(600, lambda: set_win_icon(root)); users_refresh(); root.after(1500, session_watch)
     settings_startup(); fix_shortcut_icons(); setup_this_pc()
-    for _fn in (status_loop, mail_loop, reports_loop, settings_watch): threading.Thread(target=_fn, daemon=True).start()
+    for _fn in (status_loop, mail_loop, reports_loop, settings_watch, gh_guard_loop, gh_missing_loop): threading.Thread(target=_fn, daemon=True).start()
     load_cached_list()
     poll(); root.mainloop()
 else:
