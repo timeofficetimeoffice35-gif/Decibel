@@ -1,0 +1,36 @@
+BACKUP + AUTO-RESTORE + ADMIN-FIRST  (Account 1: timeofficetimeoffice35-gif)
+==========================================================================
+
+Ye files sirf Account 1 (Time Office) ki Decibel repo mein upload hoti hain.
+Account 2 ka exe / loader.py / requirements.txt NAHI badalna - exe pehle jesa chalega.
+
+Kya naya hai (enroll_sync.py)
+ 1. Data files (users.json, keys.json, mail_state.json, activity.jsonl) ka auto backup
+    Account 1 ki PRIVATE repo "Decibel-Backup" mein (Data folder).
+ 2. Koi file haath se badle, delete ho ya poora folder delete ho -> GitHub backup se khud wapas.
+ 3. Jab tak is PC par Admin sign in na kare, koi user sign in nahi kar sakta.
+ 4. Decibel ka hard-coded password code se hata diya gaya hai.
+
+Ek dafa setup
+ A. Decibel ka purana password abhi BADLEIN (purani commits mein public tha).
+ B. Z:\Apprentice\Data ki copy mehfooz rakhein.
+ C. Account 1 mein nayi repo banayein: Decibel-Backup  -> PRIVATE (public NAHI).
+ D. Settings > Developer settings > Fine-grained tokens:
+      Repository access: sirf Decibel-Backup
+      Permission: Contents = Read and write
+      Expiry: 1 saal (khatam hone se pehle naya banayen)
+ E. Har PC par  %APPDATA%\EnrollSync\backup.json  banayein:
+      {"repo": "timeofficetimeoffice35-gif/Decibel-Backup", "token": "github_pat_...."}
+    (is file ko read-only kar dein; token code mein / public repo mein KABHI na likhein)
+ F. Is folder ki files Decibel repo mein upload karein (enroll_sync.py replace).
+    Pages 1-2 minute mein update ho jata hai; exe agli start par naya code le leta hai.
+
+Pehli dafa
+ - Pehle EK PC par chalayen. Admin sign in kare. GitHub Decibel-Backup > Data mein files aani chahiye.
+ - Phir baqi PCs par backup.json rakhein.
+
+Band karne ka tareeqa (pehle jesa)
+ - Decibel repo se enroll_sync.py delete / rename karein -> sab exe disable.
+
+Note: Encryption (cryptography) wala hissa alag hai, us ke liye exe dobara banana parta hai
+(Account 2). Is package ke liye zaroori nahi.
