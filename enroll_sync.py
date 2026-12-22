@@ -16,6 +16,210 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 LOGO_B64 = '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'
 ICON_LP_B64 = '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'      # taskbar / window icon: "LP" (the Servis logo stays in the header)
 ICON_LP_SM_B64 = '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'
+# ===== Crypto fallback. When this exe has no 'cryptography' package, a built-in pure-Python version (AES-GCM, X25519, HKDF) takes its place =====
+# It writes the SAME file format as the real package (a file made by one can be opened by the other), so the data folder is encrypted with or without it.
+def _crypto_classes():
+    import types
+    P25519 = 2 ** 255 - 19
+    sbox, p, q = [0] * 256, 1, 1
+    while True:
+        p = (p ^ ((p << 1) & 0xFF) ^ (0x1B if p & 0x80 else 0)) & 0xFF
+        q ^= (q << 1) & 0xFF; q ^= (q << 2) & 0xFF; q ^= (q << 4) & 0xFF
+        if q & 0x80: q ^= 0x09
+        x = q ^ (((q << 1) | (q >> 7)) & 0xFF) ^ (((q << 2) | (q >> 6)) & 0xFF) ^ (((q << 3) | (q >> 5)) & 0xFF) ^ (((q << 4) | (q >> 4)) & 0xFF)
+        sbox[p] = (x ^ 0x63) & 0xFF
+        if p == 1: break
+    sbox[0] = 0x63
+    xt = lambda a: (((a << 1) ^ 0x11B) & 0xFF) if a & 0x80 else (a << 1)
+    te0 = [(xt(s) << 24) | (s << 16) | (s << 8) | (xt(s) ^ s) for s in sbox]
+    ror = lambda w, n: ((w >> n) | (w << (32 - n))) & 0xFFFFFFFF
+    te1, te2, te3 = [ror(w, 8) for w in te0], [ror(w, 16) for w in te0], [ror(w, 24) for w in te0]
+
+    def key_schedule(key):
+        nk = len(key) // 4; nr = nk + 6
+        w = [int.from_bytes(key[4 * i:4 * i + 4], 'big') for i in range(nk)]
+        rcon = 1
+        for i in range(nk, 4 * (nr + 1)):
+            t = w[i - 1]
+            if i % nk == 0:
+                t = ((t << 8) | (t >> 24)) & 0xFFFFFFFF
+                t = (sbox[t >> 24] << 24) | (sbox[(t >> 16) & 255] << 16) | (sbox[(t >> 8) & 255] << 8) | sbox[t & 255]
+                t ^= rcon << 24; rcon = xt(rcon)
+            elif nk > 6 and i % nk == 4:
+                t = (sbox[t >> 24] << 24) | (sbox[(t >> 16) & 255] << 16) | (sbox[(t >> 8) & 255] << 8) | sbox[t & 255]
+            w.append(w[i - nk] ^ t)
+        return w, nr
+
+    def enc_block(rk, nr, s0, s1, s2, s3):
+        s0 ^= rk[0]; s1 ^= rk[1]; s2 ^= rk[2]; s3 ^= rk[3]; k = 4
+        for _ in range(nr - 1):
+            t0 = te0[s0 >> 24] ^ te1[(s1 >> 16) & 255] ^ te2[(s2 >> 8) & 255] ^ te3[s3 & 255] ^ rk[k]
+            t1 = te0[s1 >> 24] ^ te1[(s2 >> 16) & 255] ^ te2[(s3 >> 8) & 255] ^ te3[s0 & 255] ^ rk[k + 1]
+            t2 = te0[s2 >> 24] ^ te1[(s3 >> 16) & 255] ^ te2[(s0 >> 8) & 255] ^ te3[s1 & 255] ^ rk[k + 2]
+            t3 = te0[s3 >> 24] ^ te1[(s0 >> 16) & 255] ^ te2[(s1 >> 8) & 255] ^ te3[s2 & 255] ^ rk[k + 3]
+            s0, s1, s2, s3 = t0, t1, t2, t3; k += 4
+        o0 = ((sbox[s0 >> 24] << 24) | (sbox[(s1 >> 16) & 255] << 16) | (sbox[(s2 >> 8) & 255] << 8) | sbox[s3 & 255]) ^ rk[k]
+        o1 = ((sbox[s1 >> 24] << 24) | (sbox[(s2 >> 16) & 255] << 16) | (sbox[(s3 >> 8) & 255] << 8) | sbox[s0 & 255]) ^ rk[k + 1]
+        o2 = ((sbox[s2 >> 24] << 24) | (sbox[(s3 >> 16) & 255] << 16) | (sbox[(s0 >> 8) & 255] << 8) | sbox[s1 & 255]) ^ rk[k + 2]
+        o3 = ((sbox[s3 >> 24] << 24) | (sbox[(s0 >> 16) & 255] << 16) | (sbox[(s1 >> 8) & 255] << 8) | sbox[s2 & 255]) ^ rk[k + 3]
+        return o0, o1, o2, o3
+
+    class InvalidTag(Exception): pass
+
+    class AESGCM:
+        _objs = {}
+
+        def __new__(cls, key):
+            key = bytes(key)
+            if len(key) not in (16, 24, 32): raise ValueError('AESGCM key must be 128, 192 or 256 bits.')
+            o = cls._objs.get(key)
+            if o is None:
+                if len(cls._objs) > 64: cls._objs.clear()
+                o = object.__new__(cls); o._init(key); cls._objs[key] = o
+            return o
+
+        def _init(self, key):
+            self.rk, self.nr = key_schedule(key); self.cache = {}
+            h = self._block(b'\0' * 16); v = int.from_bytes(h, 'big'); vs = []
+            for _ in range(128):
+                vs.append(v); v = (v >> 1) ^ (0xE1 << 120 if v & 1 else 0)
+            self.tab = []
+            for k in range(16):
+                t = [0] * 256
+                for b in range(256):
+                    z = 0
+                    for j in range(8):
+                        if b & (0x80 >> j): z ^= vs[8 * k + j]
+                    t[b] = z
+                self.tab.append(t)
+
+        def _block(self, b):
+            return b''.join(w.to_bytes(4, 'big') for w in enc_block(self.rk, self.nr, *[int.from_bytes(b[i:i + 4], 'big') for i in (0, 4, 8, 12)]))
+
+        def _ctr(self, nonce, start, n):
+            rk, nr, n0, n1, n2 = self.rk, self.nr, int.from_bytes(nonce[0:4], 'big'), int.from_bytes(nonce[4:8], 'big'), int.from_bytes(nonce[8:12], 'big')
+            out = []
+            for c in range(start, start + (n + 15) // 16):
+                out.append(b''.join(w.to_bytes(4, 'big') for w in enc_block(rk, nr, n0, n1, n2, c & 0xFFFFFFFF)))
+            return b''.join(out)[:n]
+
+        def _ghash(self, aad, ct):
+            tab, y = self.tab, 0
+            def feed(data):
+                nonlocal y
+                for i in range(0, len(data), 16):
+                    blk = data[i:i + 16]
+                    if len(blk) < 16: blk = blk + b'\0' * (16 - len(blk))
+                    xb = (y ^ int.from_bytes(blk, 'big')).to_bytes(16, 'big'); z = 0
+                    for k in range(16): z ^= tab[k][xb[k]]
+                    y = z
+            feed(aad); feed(ct); feed(((len(aad) * 8) << 64 | (len(ct) * 8)).to_bytes(16, 'big'))
+            return y
+
+        def _tag(self, nonce, aad, ct):
+            ek = int.from_bytes(self._ctr(nonce, 1, 16), 'big')
+            return (self._ghash(aad, ct) ^ ek).to_bytes(16, 'big')
+
+        @staticmethod
+        def _xor(a, b): return (int.from_bytes(a, 'big') ^ int.from_bytes(b, 'big')).to_bytes(len(a), 'big') if a else b''
+
+        def encrypt(self, nonce, data, associated_data):
+            nonce, data, aad = bytes(nonce), bytes(data), bytes(associated_data or b'')
+            if len(nonce) != 12: raise ValueError('only 12-byte nonces are supported')
+            ct = self._xor(data, self._ctr(nonce, 2, len(data)))
+            return ct + self._tag(nonce, aad, ct)
+
+        def decrypt(self, nonce, data, associated_data):
+            nonce, data, aad = bytes(nonce), bytes(data), bytes(associated_data or b'')
+            ck = (nonce, data, aad)
+            if ck in self.cache: return self.cache[ck]
+            if len(nonce) != 12 or len(data) < 16: raise InvalidTag()
+            ct, tag = data[:-16], data[-16:]
+            import hmac as _h
+            if not _h.compare_digest(tag, self._tag(nonce, aad, ct)): raise InvalidTag()
+            pt = self._xor(ct, self._ctr(nonce, 2, len(ct)))
+            if len(self.cache) > 60000: self.cache.clear()
+            self.cache[ck] = pt
+            return pt
+
+    def x25519(k, u):
+        k = bytearray(k); k[0] &= 248; k[31] &= 127; k[31] |= 64
+        kn = int.from_bytes(k, 'little'); x1 = int.from_bytes(u, 'little') & ((1 << 255) - 1)
+        x2, z2, x3, z3, swap, P = 1, 0, x1, 1, 0, P25519
+        for t in range(254, -1, -1):
+            kt = (kn >> t) & 1; swap ^= kt
+            if swap: x2, x3, z2, z3 = x3, x2, z3, z2
+            swap = kt
+            a = (x2 + z2) % P; aa = a * a % P; b = (x2 - z2) % P; bb = b * b % P; e = (aa - bb) % P
+            c = (x3 + z3) % P; d = (x3 - z3) % P; da = d * a % P; cb = c * b % P
+            x3 = (da + cb) ** 2 % P; z3 = x1 * ((da - cb) ** 2) % P; x2 = aa * bb % P; z2 = e * (aa + 121665 * e) % P
+        if swap: x2, x3, z2, z3 = x3, x2, z3, z2
+        return (x2 * pow(z2, P - 2, P) % P).to_bytes(32, 'little')
+
+    class X25519PublicKey:
+        def __init__(self, b): self._b = bytes(b)
+        @classmethod
+        def from_public_bytes(cls, b):
+            if len(b) != 32: raise ValueError('An X25519 public key is 32 bytes long')
+            return cls(b)
+        def public_bytes(self, encoding=None, format=None): return self._b
+
+    class X25519PrivateKey:
+        def __init__(self, b): self._b = bytes(b)
+        @classmethod
+        def generate(cls): return cls(os.urandom(32))
+        @classmethod
+        def from_private_bytes(cls, b):
+            if len(b) != 32: raise ValueError('An X25519 private key is 32 bytes long')
+            return cls(b)
+        def public_key(self): return X25519PublicKey(x25519(self._b, b'\x09' + b'\0' * 31))
+        def private_bytes(self, encoding=None, format=None, encryption_algorithm=None): return self._b
+        def exchange(self, peer):
+            out = x25519(self._b, peer._b)
+            if out == b'\0' * 32: raise ValueError('Invalid key')
+            return out
+
+    class SHA256: name = 'sha256'
+
+    class HKDF:
+        def __init__(self, algorithm, length, salt, info): self.n, self.salt, self.info = length, salt, info or b''
+        def derive(self, ikm):
+            prk = hmac.new(self.salt or b'\0' * 32, ikm, hashlib.sha256).digest(); t, okm, i = b'', b'', 1
+            while len(okm) < self.n:
+                t = hmac.new(prk, t + self.info + bytes([i]), hashlib.sha256).digest(); okm += t; i += 1
+            return okm[:self.n]
+
+    class NoEncryption: pass
+    ns = types.SimpleNamespace
+    return ns(AESGCM=AESGCM, InvalidTag=InvalidTag, X25519PrivateKey=X25519PrivateKey, X25519PublicKey=X25519PublicKey, SHA256=SHA256, HKDF=HKDF, NoEncryption=NoEncryption,
+              Encoding=ns(Raw='Raw'), PrivateFormat=ns(Raw='Raw'), PublicFormat=ns(Raw='Raw'))
+
+
+def _crypto_fallback():
+    import sys, types
+    try:
+        import cryptography.hazmat.primitives.ciphers.aead, cryptography.hazmat.primitives.asymmetric.x25519    # noqa: F401
+        import cryptography.hazmat.primitives.kdf.hkdf, cryptography.hazmat.primitives.serialization, cryptography.hazmat.primitives.hashes    # noqa: F401
+        return 'package'
+    except Exception: pass
+    c = _crypto_classes()
+    def mod(name, **kw):
+        m = types.ModuleType(name); m.__path__ = []; m.__dict__.update(kw); sys.modules[name] = m; return m
+    top = mod('cryptography'); haz = mod('cryptography.hazmat'); prim = mod('cryptography.hazmat.primitives')
+    ciph = mod('cryptography.hazmat.primitives.ciphers'); asym = mod('cryptography.hazmat.primitives.asymmetric'); kdf = mod('cryptography.hazmat.primitives.kdf')
+    aead = mod('cryptography.hazmat.primitives.ciphers.aead', AESGCM=c.AESGCM)
+    x = mod('cryptography.hazmat.primitives.asymmetric.x25519', X25519PrivateKey=c.X25519PrivateKey, X25519PublicKey=c.X25519PublicKey)
+    hk = mod('cryptography.hazmat.primitives.kdf.hkdf', HKDF=c.HKDF)
+    hs = mod('cryptography.hazmat.primitives.hashes', SHA256=c.SHA256)
+    se = mod('cryptography.hazmat.primitives.serialization', Encoding=c.Encoding, PrivateFormat=c.PrivateFormat, PublicFormat=c.PublicFormat, NoEncryption=c.NoEncryption)
+    top.hazmat = haz; haz.primitives = prim; prim.ciphers = ciph; prim.asymmetric = asym; prim.kdf = kdf; prim.hashes = hs; prim.serialization = se
+    ciph.aead = aead; asym.x25519 = x; kdf.hkdf = hk
+    return 'built-in'
+
+
+CRYPTO_ENGINE = _crypto_fallback()
+
+
 APP = os.path.join(os.environ.get('APPDATA') or os.path.dirname(os.path.abspath(__file__)), 'EnrollSync')
 os.makedirs(APP, exist_ok=True)
 CFG_FILE, SNAP_FILE, LIST_FILE = os.path.join(APP, 'config.json'), os.path.join(APP, 'snapshot.json'), os.path.join(APP, 'employee_list.dat')
@@ -2853,6 +3057,26 @@ us_prot_v = tk.StringVar()
 _pr = tk.Frame(l1, bg='white'); _pr.pack(fill='x', pady=(0, 6))
 _pb = ttk.Button(_pr, text='Set / change protection password', command=lambda: ui_prot_set()); _pb.pack(side='left'); ADMIN_W.add(str(_pb))
 tk.Label(_pr, textvariable=us_prot_v, bg='white', fg=MUTED, font=('Segoe UI', 9)).pack(side='left', padx=10)
+# ---- Backup settings (PC 2)
+bk_dir_v, bk_min_v, bk_keep_v, bk_msg_v = tk.StringVar(), tk.StringVar(value='30'), tk.StringVar(value='30'), tk.StringVar()
+tk.Frame(l1, bg=LINE, height=1).pack(fill='x', pady=(4, 8))
+tk.Label(l1, text='Backup (a folder on another PC, e.g. PC 2)', bg='white', fg=INK, font=FB).pack(anchor='w', pady=(0, 4))
+_bd = tk.Frame(l1, bg='white'); _bd.pack(fill='x', pady=(0, 6))
+lbl(_bd, 'Backup folder', fg=INK, font=FB, width=14, anchor='w').pack(side='left')
+_bde = ttk.Entry(_bd, textvariable=bk_dir_v); _bde.pack(side='left', fill='x', expand=True, padx=(0, 8)); ADMIN_W.add(str(_bde))
+_bds = ttk.Button(_bd, text='Search PCs', command=lambda: bk_search_dialog()); _bds.pack(side='right'); ADMIN_W.add(str(_bds))
+_bdb = ttk.Button(_bd, text='Browse', command=lambda: bk_browse()); _bdb.pack(side='right', padx=(0, 6)); ADMIN_W.add(str(_bdb))
+_bt = tk.Frame(l1, bg='white'); _bt.pack(fill='x', pady=(0, 6))
+lbl(_bt, 'Snapshot every', fg=INK, font=FB, width=14, anchor='w').pack(side='left')
+_bm = ttk.Spinbox(_bt, from_=1, to=1440, width=6, textvariable=bk_min_v); _bm.pack(side='left'); ADMIN_W.add(str(_bm))
+lbl(_bt, 'minutes      keep', fg=INK, font=FN).pack(side='left', padx=8)
+_bk = ttk.Spinbox(_bt, from_=1, to=365, width=5, textvariable=bk_keep_v); _bk.pack(side='left'); ADMIN_W.add(str(_bk))
+lbl(_bt, 'days', fg=INK, font=FN).pack(side='left', padx=8)
+_bs = ttk.Button(_bt, text='Save backup settings', style='Primary.TButton', command=lambda: ui_bk_save()); _bs.pack(side='left', padx=(18, 6)); ADMIN_W.add(str(_bs))
+_bn = ttk.Button(_bt, text='Back up now', command=lambda: ui_bk_now()); _bn.pack(side='left'); ADMIN_W.add(str(_bn))
+tk.Label(l1, textvariable=bk_msg_v, bg='white', fg=MUTED, font=('Segoe UI', 9), anchor='w', justify='left', wraplength=900).pack(anchor='w')
+note(l1, 'Every change the program makes to its data files is copied to the backup folder at once (Data sub-folder). If someone changes or deletes a file by hand, the last saved copy is put back automatically within about 15 seconds. '
+         'Besides that, a dated copy of the whole data folder is kept in the Snapshots sub-folder every N minutes (only when something changed) and removed after the days set here.').pack(anchor='w', pady=(2, 8))
 _sr_ = ttk.Button(l1, text='Create setup for another PC', command=lambda: create_setup_package()); _sr_.pack(anchor='w', pady=(0, 8)); ADMIN_W.add(str(_sr_))
 note(l1, 'Folder account + password: when the folder on the server is locked (only one Windows account may enter), type that account here. The exe logs in with it by itself every time, so nobody types a folder password; the setup for another PC carries it. Empty = the Windows login of the PC is used. Folder path: type the path of the shared folder on the server, e.g.  \\\\SERVER\\LeaveUploaderData  (or the folder of a mapped drive), then press Save & connect. For another PC press "Create setup for another PC": the Admin gives that setup to the user, so nobody types the path.').pack(anchor='w', pady=(0, 6))
 tk.Label(l1, textvariable=us_msg, bg='white', fg=ERROR_RED, font=('Segoe UI', 9), anchor='w', justify='left', wraplength=900).pack(anchor='w')
@@ -6482,136 +6706,281 @@ def decibel_login_gate():
     return res['ok']
 
 
-# ===== GitHub backup / auto-restore and Admin-first sign-in =====
-GH_FILES = ('users.json', 'keys.json', 'mail_state.json')
-GH_PENDING = set()
+# ===== PC 2 backup: live copy + timed snapshots + automatic put-back, Admin-first sign-in, Dashboard-only for users, e-mail with all folder files =====
+BK_FILES = ('keys.json', 'users.json', 'mail_state.json')
+BK_PENDING, BK_SEEN, BK_CACHE, BK_STATUS = set(), set(), {'t': 0.0, 'v': None}, {'live': '', 'snap': '', 'err': ''}
+BK_DEFAULT = {'dir': '', 'min': 30, 'keep': 30}
 
 
-def _gitsha(b): return hashlib.sha1(b'blob %d\0' % len(b) + b).hexdigest()
+def bk_conf():
+    """Backup settings the Admin saved (shared by every PC through the user file); this PC's own copy is used when the user file cannot be read."""
+    c = dict(BK_DEFAULT); c.update(cfg.get('bk') or {})
+    if time.time() - BK_CACHE['t'] > 30:
+        BK_CACHE['t'] = time.time()
+        try:
+            s = (users_read().get('settings') or {}).get('bk')
+            if s: BK_CACHE['v'] = s; cfg['bk'] = s; save_json(CFG_FILE, cfg)
+        except Exception: pass
+    c.update(BK_CACHE['v'] or {})
+    return c
 
 
-def gh_call(url, accept='application/vnd.github.object+json', body=None, method='GET'):
-    conf = load_json(os.path.join(APP, 'backup.json'), {})
-    head = {'Authorization': 'Bearer ' + conf['token'], 'Accept': accept, 'User-Agent': 'EnrollSync'}
-    data = json.dumps(body).encode() if body else None
-    with urllib.request.urlopen(urllib.request.Request(url, data, head, method=method), timeout=60) as r:
-        return r.read()
+def bk_dir():
+    d = (bk_conf().get('dir') or '').strip()
+    return os.path.join(d, 'Data') if d else ''
 
 
-def gh_url(name): return f"https://api.github.com/repos/{load_json(os.path.join(APP, 'backup.json'), {})['repo']}/contents/Data/{name}"
-
-
-def gh_meta(name):
-    try: return json.loads(gh_call(gh_url(name)))
-    except urllib.error.HTTPError as e:
-        if e.code == 404: return None
-        raise
-
-
-def gh_put(name, data):
-    meta = gh_meta(name)
-    body = {'message': f'{socket.gethostname()} {name}', 'content': base64.b64encode(data).decode()}
-    if meta: body['sha'] = meta['sha']
-    gh_call(gh_url(name), body=body, method='PUT')
-
-
-def gh_push(name):
-    try:
-        with open(os.path.join(shared_dir(), name), 'rb') as f: gh_put(name, f.read())
-        GH_PENDING.discard(name)
-    except Exception as e:
-        GH_PENDING.add(name); log(f'GitHub backup of {name} pending: {e}')
-
-
-def _gh_read(path):
+def _bk_read(path):
     try:
         with open(path, 'rb') as f: return f.read()
     except OSError: return None
 
 
-def gh_check(name):
+def _bk_write(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + '.tmp'
+    with open(tmp, 'wb') as f: f.write(data)
+    try: os.replace(tmp, path)
+    except OSError:                                          # no right to rename / delete on the share: write straight into the file
+        with open(path, 'wb') as f: f.write(data)
+        try: os.remove(tmp)
+        except OSError: pass
+
+
+def bk_test(d):
+    """(True, '') when this PC can write into the folder and read it back."""
+    try:
+        t = os.path.join(d, 'Data', '.test_' + socket.gethostname())
+        _bk_write(t, b'ok')
+        if _bk_read(t) != b'ok': return False, 'the test file could not be read back'
+        os.remove(t); return True, ''
+    except Exception as e: return False, str(e)
+
+
+def bk_push(name):
+    d = bk_dir()
+    try:
+        data = _bk_read(os.path.join(shared_dir(), name))
+        if d and data is not None: _bk_write(os.path.join(d, name), data); BK_STATUS.update(live=_now(), err='')
+        BK_PENDING.discard(name)
+    except Exception as e:
+        BK_PENDING.add(name); BK_STATUS['err'] = f'backup folder not reachable: {e}'; log(f'backup of {name} pending: {e}')
+
+
+def bk_check(name):
+    d = bk_dir()
+    if not d: return
     path = os.path.join(shared_dir(), name)
-    if name in GH_PENDING: return gh_push(name)
-    meta = gh_meta(name)
-    local = _gh_read(path)
-    if meta is None:
-        if local is not None: gh_put(name, local)          # pehli dafa: backup bana do
+    if name in BK_PENDING: return bk_push(name)
+    bpath = os.path.join(d, name)
+    backup, local = _bk_read(bpath), _bk_read(path)
+    if backup is None:
+        if local is not None: _bk_write(bpath, local)        # first time: make the backup
         return
-    if local is not None and _gitsha(local) == meta['sha']: return
-    time.sleep(10)                                         # app ki apni likhai ko push hone ka waqt
-    local, meta = _gh_read(path), gh_meta(name)
-    if name in GH_PENDING or (local is not None and _gitsha(local) == meta['sha']): return
-    remote = gh_call(gh_url(name), 'application/vnd.github.raw+json')
+    if local == backup: return
+    time.sleep(10)                                           # time for the program's own write to reach the backup
+    backup, local = _bk_read(bpath), _bk_read(path)
+    if name in BK_PENDING or local == backup or backup is None: return
+    with _FLock(path): _bk_write(path, backup)
+    log(f'{name} was changed outside the program - the last saved copy was put back')
+    _tamper_note(path, f'{name} changed outside the program - restored from the backup folder')
+
+
+def bk_activity():
+    d = bk_dir()
+    if not d: return
+    name = 'activity.jsonl'; path = os.path.join(shared_dir(), name); bpath = os.path.join(d, name)
+    ok = (lambda l: l.strip() and b'"n"' in l and b'"c"' in l) if _crypto_on() else (lambda l: l.strip())
+    backup = (_bk_read(bpath) or b'').splitlines()
     with _FLock(path):
-        with open(path + '.tmp', 'wb') as f: f.write(remote)
-        os.replace(path + '.tmp', path)
-    log(f'{name} was changed outside the app - restored from GitHub')
+        local = (_bk_read(path) or b'').splitlines()
+        seen = set(backup)
+        merged = backup + [l for l in local if ok(l) and l not in seen]      # deleted lines come back, hand-written lines go
+        if merged != local: _bk_write(path, b'\n'.join(merged) + b'\n')
+    if merged != backup: _bk_write(bpath, b'\n'.join(merged) + b'\n')
 
 
-def gh_activity():
-    name = 'activity.jsonl'; path = os.path.join(shared_dir(), name)
-    meta = gh_meta(name)
-    remote = gh_call(gh_url(name), 'application/vnd.github.raw+json').splitlines() if meta else []
-    with _FLock(path):
-        local = (_gh_read(path) or b'').splitlines()
-        seen = set(remote)
-        merged = remote + [l for l in local if l.strip() and l not in seen]     # delete hui lines wapas aa jati hain
-        if merged != local:
-            with open(path + '.tmp', 'wb') as f: f.write(b'\n'.join(merged) + b'\n')
-            os.replace(path + '.tmp', path)
-    if merged != remote: gh_put(name, b'\n'.join(merged) + b'\n')
+def bk_restore_missing(startup=False):
+    d = bk_dir()
+    if not d: return
+    for n in ('keys.json', 'users.json', 'mail_state.json', 'activity.jsonl'):     # keys.json first
+        path = os.path.join(shared_dir(), n)                  # shared_dir() makes the folder again
+        if os.path.isfile(path): BK_SEEN.add(n); continue
+        if not startup and n not in BK_SEEN: continue
+        try:
+            data = _bk_read(os.path.join(d, n))
+            if data is None: continue
+            _bk_write(path, data); BK_SEEN.add(n); log(f'{n} was missing - restored from the backup folder')
+        except Exception as e: log(f'restore {n}: {e}')
 
 
-def _gh_hook(fn_name, pick):
+def _bk_sig():
+    h = hashlib.sha1()
+    for r, ds, fs in os.walk(shared_dir()):
+        ds[:] = [x for x in ds if x != 'Snapshots']
+        for f in sorted(fs):
+            try: s = os.stat(os.path.join(r, f)); h.update(f'{r}|{f}|{s.st_size}|{int(s.st_mtime)}'.encode())
+            except OSError: pass
+    return h.hexdigest()
+
+
+def bk_snapshot(force=False):
+    """A dated copy of the WHOLE data folder (every file) in <backup folder>\\Snapshots. Taken every N minutes (set by the Admin) when something changed."""
+    c = bk_conf(); root_dir = (c.get('dir') or '').strip()
+    if not root_dir: return ''
+    snaps, fmt = os.path.join(root_dir, 'Snapshots'), '%Y-%m-%d_%H%M'
+    os.makedirs(snaps, exist_ok=True)
+    names = sorted(n for n in os.listdir(snaps) if re.match(r'^\d{4}-\d\d-\d\d_\d{4}$', n))
+    cutoff = datetime.now() - timedelta(days=int(c.get('keep', 30)))
+    for n in names:
+        try:
+            if datetime.strptime(n, fmt) < cutoff: shutil.rmtree(os.path.join(snaps, n), ignore_errors=True)       # older than the days set by the Admin
+        except ValueError: pass
+    names = [n for n in names if os.path.isdir(os.path.join(snaps, n))]
+    if names and not force:
+        try:
+            if datetime.now() - datetime.strptime(names[-1], fmt) < timedelta(minutes=int(c.get('min', 30))): return ''
+        except ValueError: pass
+    for f in BK_FILES: bk_check(f)                                   # a changed file is put back BEFORE it is copied
+    sig, sigf = _bk_sig(), os.path.join(snaps, '.last_sig')
+    if not force and _bk_read(sigf) == sig.encode(): return ''       # nothing changed since the last snapshot
+    dest = os.path.join(snaps, datetime.now().strftime(fmt))
+    try: os.mkdir(dest)
+    except FileExistsError:
+        if not force: return ''                                      # another PC took this minute
+    shutil.copytree(shared_dir(), dest, dirs_exist_ok=True, ignore=shutil.ignore_patterns('*.tmp', '*.lock', '*.lck', 'Snapshots'))
+    _bk_write(sigf, sig.encode())
+    BK_STATUS.update(snap=os.path.basename(dest), err=''); log(f'backup snapshot saved: {dest}')
+    return dest
+
+
+def bk_full_backup():
+    """'Back up now': live copy checked, then a snapshot right away."""
+    for f in BK_FILES: bk_check(f)
+    bk_activity(); return bk_snapshot(True)
+
+
+def _bk_hook(fn_name, pick):
     orig = globals()[fn_name]
     def wrapped(*a, **k):
         r = orig(*a, **k)
         try: name = pick(*a)
         except Exception: name = None
-        if name in GH_FILES: threading.Thread(target=gh_push, args=(name,), daemon=True).start()
+        if name in BK_FILES: threading.Thread(target=bk_push, args=(name,), daemon=True).start()
         return r
     globals()[fn_name] = wrapped
 
 
-_gh_hook('_write_file', lambda p, d: os.path.basename(p))
-_gh_hook('_keys_write', lambda k: 'keys.json')
-_gh_hook('_mail_save', lambda p, s: os.path.basename(p))
+_bk_hook('_write_file', lambda p, d: os.path.basename(p))
+_bk_hook('_keys_write', lambda k: 'keys.json')
+_bk_hook('_mail_save', lambda p, s: os.path.basename(p))
 
 
-def gh_guard_loop():
-    while True:
-        if os.path.isfile(os.path.join(APP, 'backup.json')):
-            for n in GH_FILES:
-                try: gh_check(n)
-                except Exception as e: log(f'GitHub check {n}: {e}')
-            try: gh_activity()
-            except Exception as e: log(f'GitHub activity: {e}')
-        time.sleep(60)
-
-
-GH_SEEN = set()
-
-
-def gh_restore_missing(startup=False):
-    for n in ('keys.json', 'users.json', 'mail_state.json', 'activity.jsonl'):     # keys.json pehle
-        path = os.path.join(shared_dir(), n)                  # shared_dir() folder dobara bana deta hai
-        if os.path.isfile(path): GH_SEEN.add(n); continue
-        if not startup and n not in GH_SEEN: continue
+def bk_guard_loop():
+    n = 0
+    while not STOP.is_set():
         try:
-            if gh_meta(n) is None: continue
-            data = gh_call(gh_url(n), 'application/vnd.github.raw+json')
-            with open(path + '.tmp', 'wb') as f: f.write(data)
-            os.replace(path + '.tmp', path); GH_SEEN.add(n)
-            log(f'{n} was missing - restored from GitHub')
-        except Exception as e: log(f'restore {n}: {e}')
+            if bk_dir():
+                for f in BK_FILES: bk_check(f)
+                if n % 4 == 0: bk_activity(); bk_snapshot()
+        except Exception as e: BK_STATUS['err'] = f'backup folder not reachable: {e}'; log(f'backup check: {e}')
+        n += 1; STOP.wait(15)
 
 
-def gh_missing_loop():
-    while True:
-        time.sleep(5)
-        if os.path.isfile(os.path.join(APP, 'backup.json')): gh_restore_missing()
+def bk_missing_loop():
+    while not STOP.is_set():
+        STOP.wait(5)
+        try: bk_restore_missing()
+        except Exception as e: log(f'backup restore: {e}')
 
 
+# ---- Backup settings (Admin): folder, snapshot time, keep days
+def bk_browse():
+    d = filedialog.askdirectory(parent=root, title='Backup folder (a folder on PC 2)')
+    if d: bk_dir_v.set(os.path.normpath(d))
+
+
+def _net_view(args):
+    import subprocess
+    r = subprocess.run(['net', 'view'] + args, capture_output=True, text=True, timeout=25, creationflags=0x08000000)
+    return (r.stdout or '') + (r.stderr or '')
+
+
+def bk_search_dialog():
+    win = _dialog('Search PCs on the network', root); st = {'pc': ''}
+    tk.Label(win, text='Double-click the PC, then the shared folder.', font=('Segoe UI', 10, 'bold'), fg=INK, bg='white').pack(anchor='w', padx=18, pady=(14, 4))
+    lb = tk.Listbox(win, width=52, height=12, font=('Segoe UI', 10)); lb.pack(padx=18, pady=4)
+    msg = tk.StringVar(); tk.Label(win, textvariable=msg, font=('Segoe UI', 9), fg=MUTED, bg='white', wraplength=380, justify='left').pack(anchor='w', padx=18)
+
+    def load_pcs():
+        st['pc'] = ''; lb.delete(0, 'end'); msg.set('Searching ...'); win.update_idletasks()
+        try:
+            pcs = re.findall(r'^\\\\(\S+)', _net_view([]), re.M)
+            for p in pcs: lb.insert('end', p)
+            msg.set('' if pcs else 'No PC was found automatically. Close this window and use Browse, or type the path (like \\\\PC-NAME\\FolderName).')
+        except Exception as e: msg.set(f'The search failed ({e}). Use Browse or type the path.')
+
+    def load_shares(pc):
+        msg.set(f'Folders shared by {pc} ...'); win.update_idletasks()
+        try:
+            sh = re.findall(r'^(\S.*?)\s{2,}Disk', _net_view([f'\\\\{pc}', '/all']), re.M)
+            if not sh: msg.set(f'No shared folder is visible on {pc} (or this PC may not enter it).'); return
+            st['pc'] = pc; lb.delete(0, 'end')
+            for s in sh: lb.insert('end', s.strip())
+            msg.set(f'Double-click the folder on {pc}.')
+        except Exception as e: msg.set(f'Could not read {pc}: {e}')
+
+    def pick(_e=None):
+        sel = lb.curselection()
+        if not sel: return
+        v = lb.get(sel[0])
+        if not st['pc']: load_shares(v)
+        else: bk_dir_v.set(f'\\\\{st["pc"]}\\{v}'); win.destroy()
+    lb.bind('<Double-Button-1>', pick)
+    bf = tk.Frame(win, bg='white'); bf.pack(anchor='e', padx=18, pady=12)
+    ttk.Button(bf, text='Search again', command=load_pcs).pack(side='left'); ttk.Button(bf, text='Close', command=win.destroy).pack(side='left', padx=(8, 0))
+    _center(win, root); win.after(150, load_pcs); win.grab_set()
+
+
+def ui_bk_save():
+    if not SESSION.get('admin'): messagebox.showinfo('Backup', 'Only the Admin can change the backup settings.', parent=root); return
+    d = os.path.normpath(bk_dir_v.get().strip()) if bk_dir_v.get().strip() else ''
+    try:
+        m, k = int(bk_min_v.get()), int(bk_keep_v.get())
+        if not (1 <= m <= 1440 and 1 <= k <= 365): raise ValueError
+    except ValueError: messagebox.showwarning('Backup', 'Snapshot every: 1 - 1440 minutes.   Keep: 1 - 365 days.', parent=root); return
+    if d:
+        ok, why = bk_test(d)
+        if not ok: messagebox.showerror('Backup folder', f'This folder cannot be used:\n{why}\n\nGive the Windows account of this PC the right to write in it (Sharing + Security).', parent=root); return
+    conf = {'dir': d, 'min': m, 'keep': k}
+    try: users_update(lambda doc: doc.setdefault('settings', {}).__setitem__('bk', conf))
+    except Exception as e: messagebox.showerror('Backup', f'Could not save: {e}', parent=root); return
+    cfg['bk'] = conf; save_json(CFG_FILE, cfg); BK_CACHE.update(t=time.time(), v=conf)
+    log(f'Backup settings saved by {SESSION.get("id", "")}: {d} / every {m} min / keep {k} days')
+    bk_msg_v.set('Saved. Every PC uses these settings.' if d else 'Saved. The backup is switched off (no folder).')
+    if d: threading.Thread(target=lambda: (bk_check('keys.json'), bk_check('users.json'), bk_check('mail_state.json'), bk_activity()), daemon=True).start()
+
+
+def ui_bk_now():
+    if not bk_dir(): messagebox.showinfo('Backup', 'Choose the backup folder and press Save first.', parent=root); return
+    bk_msg_v.set('Backing up ...')
+    def run():
+        try: r = bk_full_backup(); root.after(0, lambda: bk_msg_v.set('Backup done.' + (f'  Snapshot: {os.path.basename(r)}' if r else '')))
+        except Exception as e:
+            err = str(e); root.after(0, lambda: bk_msg_v.set(f'Backup failed: {err}'))
+    threading.Thread(target=run, daemon=True).start()
+
+
+def _bk_ui_tick():
+    try:
+        if not bk_msg_v.get().startswith(('Backing', 'Saved', 'Backup done', 'Backup failed')) or not SESSION.get('admin'):
+            c = bk_conf(); t = 'Backup folder not set - the Admin chooses it in Sourcing > Login.' if not c.get('dir') else f"Live copy: {BK_STATUS['live'] or '-'}   Last snapshot: {BK_STATUS['snap'] or '-'}" + (f"   !  {BK_STATUS['err']}" if BK_STATUS['err'] else '')
+            bk_msg_v.set(t)
+    except Exception: pass
+    root.after(5000, _bk_ui_tick)
+
+
+# ---- Admin first: nobody else can sign in on this PC until an Admin has signed in
 ADMIN_SEEN = [False]
 _users_signin_orig = users_signin
 
@@ -6621,19 +6990,70 @@ def users_signin(uid, pw):
     if rec is not None and rec.get('status') == 'approved':
         if rec.get('role') == 'admin': ADMIN_SEEN[0] = True
         elif not ADMIN_SEEN[0]:
-            CRY['dk'] = None                                   # data key band, user andar nahi ja sakta
+            CRY['dk'] = None                                   # data key stays closed
             raise RuntimeError('Is PC par pehle Admin sign in kare. Admin ke sign in karne ke baad aap sign in kar sakte hain.')
     return rec, why, note
 
 
+# ---- Users (not Admin) see only the Dashboard; the Sourcing tab is for the Admin
+def _apply_role_tabs():
+    try:
+        if SESSION.get('admin'):
+            if str(nb.tab(tab_rep, 'state')) == 'hidden': nb.add(tab_rep)
+        else:
+            if str(nb.tab(tab_rep, 'state')) != 'hidden':
+                nb.select(tab_dash); TAB['cur'] = nb.select(); nb.hide(tab_rep)
+    except Exception: pass
+
+
+_users_refresh_orig = users_refresh
+
+
+BK_UI = {'loaded': False}
+
+
+def users_refresh():
+    _users_refresh_orig(); _apply_role_tabs()
+    try:
+        if SESSION.get('admin') and not BK_UI['loaded']:
+            c = bk_conf(); bk_dir_v.set(c.get('dir', '')); bk_min_v.set(str(c.get('min', 30))); bk_keep_v.set(str(c.get('keep', 30))); BK_UI['loaded'] = True
+        elif not SESSION.get('admin'): BK_UI['loaded'] = False
+    except Exception: pass
+
+
+# ---- E-mail: the data backup of the daily mail = EVERY file of the data folder (keys, users, mail state, activity, .bak copies, the daily Backup folder, tamper log)
+def data_backup_attach():
+    import zipfile
+    if not _crypto_on(): return [], '\nData backup: not attached (the data folder is not encrypted yet).\n'
+    base = shared_dir(); files = []
+    for r, ds, fs in os.walk(base):
+        ds[:] = [x for x in ds if x != 'Snapshots']
+        for f in fs:
+            if not f.lower().endswith(('.tmp', '.lock', '.lck')): files.append(os.path.relpath(os.path.join(r, f), base))
+    files.sort(key=lambda p: (p != 'keys.json', p.count(os.sep), p))
+
+    def build(parts):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, 'w', zipfile.ZIP_DEFLATED) as z:
+            for rel in parts: z.write(os.path.join(base, rel), rel)
+        return buf.getvalue()
+    data, note = build(files), ''
+    if len(data) > 18 * 1024 * 1024:
+        files = [p for p in files if os.sep not in p]; data, note = build(files), ' (the daily Backup sub-folder was left out - too big for e-mail)'
+    if len(data) > 18 * 1024 * 1024:
+        files = [p for p in files if p != 'activity.jsonl']; data, note = build(files), ' (activity.jsonl was left out - too big for e-mail, back it up from the folder)'
+    if len(data) > 18 * 1024 * 1024: return [], '\nData backup: not attached (too big for e-mail).\n'
+    return [(f'LeaveUploader_Data_Backup_{date.today():%Y%m%d}.zip', data)], f'\nData backup (encrypted): {len(files)} file(s) of the data folder are attached{note}.\n' + 'Files: ' + ', '.join(files[:25]) + ('' if len(files) <= 25 else ' ...') + '\nKeep this mail: it is the copy if the Data folder is ever deleted.\n'
+
+
 root.protocol('WM_DELETE_WINDOW', lambda: (root.iconify(), log('The window cannot be closed - it was minimized. To exit use the Exit button (password).')))
-try:
-    if os.path.isfile(os.path.join(APP, 'backup.json')): share_connect(); gh_restore_missing(True)       # files / folder deleted -> GitHub se wapas
+try: share_connect(); bk_restore_missing(True)       # files / folder deleted -> back from the backup folder before the sign-in
 except Exception as _e: log(f'startup restore: {_e}')
+root.after(5000, _bk_ui_tick)
 if decibel_login_gate():
     root.deiconify(); set_lock(True); set_win_icon(root); root.after(600, lambda: set_win_icon(root)); users_refresh(); root.after(1500, session_watch)
     settings_startup(); fix_shortcut_icons(); setup_this_pc()
-    for _fn in (status_loop, mail_loop, reports_loop, settings_watch, gh_guard_loop, gh_missing_loop): threading.Thread(target=_fn, daemon=True).start()
+    for _fn in (status_loop, mail_loop, reports_loop, settings_watch, bk_guard_loop, bk_missing_loop): threading.Thread(target=_fn, daemon=True).start()
     load_cached_list()
     poll(); root.mainloop()
 else:
