@@ -6382,7 +6382,7 @@ def bx_pick():
 def bx_click(k):
     picked = bx_pick()
     if not picked:
-        messagebox.showinfo('Mail select karein', 'Pehle Unread Mails mein mail par click karke select karein, phir us box ka button dabayein.'); return
+        messagebox.showinfo('Select a mail', 'First click a mail in Unread Mails to select it, then press the button of that box.'); return
     if k == 'reply': rp_start(picked); return
     n = 0
     for r in picked:
@@ -6400,10 +6400,10 @@ def rp_start(picked):
     ok_states = ('Completed', 'Reply failed')
     done = [r for r in picked if (DASH['mstate'].get(r['id']) or ('', ''))[1] in ok_states]
     if not done:
-        messagebox.showinfo('Email Replies', 'Reply sirf un mails ka jata hai jin ka process Completed ho chuka ho.\n\nPehle mail ko uske box ke button se process karein; box ke upar Completed aane ke baad Email Replies dabayein.'); return
+        messagebox.showinfo('Email Replies', 'A reply is sent only for mails whose process is Completed.\n\nFirst process the mail with the button of its box; when Completed shows above the box, press Email Replies.'); return
     skip, txt = len(picked) - len(done), cfg.get('reply_text') or 'OK'
-    t = f'{len(done)} mail(s) par Reply All bheja jayega (text: "{txt}"):\n\n' + '\n'.join('  ' + r['subj'][:70] for r in done[:10]) + (f'\n  ... aur {len(done) - 10}' if len(done) > 10 else '')
-    if skip: t += f'\n\n{skip} mail(s) skip honge (unka process Completed nahi).'
+    t = f'Reply All will be sent to {len(done)} mail(s) (text: "{txt}"):\n\n' + '\n'.join('  ' + r['subj'][:70] for r in done[:10]) + (f'\n  ... and {len(done) - 10} more' if len(done) > 10 else '')
+    if skip: t += f'\n\n{skip} mail(s) will be skipped (their process is not Completed).'
     if not messagebox.askyesno('Email Replies', t + '\n\nSend now?'): return
     RP['pending'] += len(done); G['badge']['reply'] = ('Sending ...', 'busy'); G['dirty'] = True
     for r in done: DASH['mstate'][r['id']] = ('reply', 'Sending')
@@ -6981,17 +6981,26 @@ def _bk_ui_tick():
 
 
 # ---- Admin first: nobody else can sign in on this PC until an Admin has signed in
-ADMIN_SEEN = [False]
+ADMIN_SEEN = [None]                      # the day (this program run) on which an Admin signed in
 _users_signin_orig = users_signin
 
 
 def users_signin(uid, pw):
+    """Nobody except the Admin can sign in on a day until an Admin has signed in - on ANY PC (the day is stored inside the encrypted user file)."""
     rec, why, note = _users_signin_orig(uid, pw)
     if rec is not None and rec.get('status') == 'approved':
-        if rec.get('role') == 'admin': ADMIN_SEEN[0] = True
-        elif not ADMIN_SEEN[0]:
-            CRY['dk'] = None                                   # data key stays closed
-            raise RuntimeError('Is PC par pehle Admin sign in kare. Admin ke sign in karne ke baad aap sign in kar sakte hain.')
+        today = date.today().isoformat()
+        if rec.get('role') == 'admin':
+            ADMIN_SEEN[0] = today
+            try: users_update(lambda d: d.setdefault('settings', {}).__setitem__('admin_day', {'date': today, 'by': rec.get('id', ''), 'pc': socket.gethostname(), 'at': _now()}))
+            except Exception as e: log(f'Admin sign-in of the day not stored: {e}')
+        elif ADMIN_SEEN[0] != today:
+            try: ok = ((users_read().get('settings') or {}).get('admin_day') or {}).get('date') == today
+            except Exception: ok = False
+            if ok: ADMIN_SEEN[0] = today
+            else:
+                CRY['dk'] = None                                   # data key stays closed
+                raise RuntimeError('The Admin has not signed in yet today. Please ask the Admin to sign in first (on any PC), then you can sign in.')
     return rec, why, note
 
 
