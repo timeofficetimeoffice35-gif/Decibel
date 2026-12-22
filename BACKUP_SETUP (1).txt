@@ -1,0 +1,45 @@
+BACKUP (PC 2) + ENCRYPTION  -  sirf Account 1 ki Decibel repo (exe / Account 2 ko kuch nahi badalna)
+=======================================================================================================
+
+Is repo mein 2 files badalni hain:
+   enroll_sync.py     (replace)
+   BACKUP_SETUP.txt   (replace - yehi file)
+
+PEHLE (ek dafa)
+  1. Chaaron PCs par exe band karein.
+  2. Z:\Apprentice\Data folder ki ek COPY kisi mehfooz jagah rakhein.
+  3. Decibel ka purana password badlein (purani commits mein public tha).
+
+PC 2 par
+  4. D:\EnrollBackup folder banayen.
+  5. Folder > Properties > Sharing > Advanced Sharing > Share this folder.
+       Share name: EnrollBackup$   ($ lagane se network list mein nazar nahi aata)
+       Permissions: sirf wo Windows account jis se PCs chalte hain -> Change (Read + Write). Everyone hata dein.
+     Security tab mein bhi usi account ko Modify den.
+  6. Agar PC 2 ka login alag hai to har PC par ek dafa (CMD):
+       cmdkey /add:PC2-NAAM /user:PC2-NAAM\ACCOUNT /pass:PASSWORD
+
+GitHub par
+  7. enroll_sync.py replace karein, Actions "Publish code to Pages" green hone dein (1-2 minute).
+
+Pehli start
+  8. SIRF Admin wale PC par exe chalayen aur Admin sign in kare.
+     Data folder 100% encrypt hota hai aur RECOVERY KEY ek dafa dikhti hai - usay likh kar mehfooz rakhein.
+  9. Admin: Sourcing > Login > "Backup" box:
+       Backup folder : Search PCs / Browse se PC 2 ka share chunein (ya \\PC2-NAAM\EnrollBackup$ likhein)
+       Snapshot every: kitne minute baad dated copy chahiye (1 - 1440)
+       keep          : kitne din purani copies rakhni hain
+       "Save backup settings" dabayein (pehle folder test hota hai), phir "Back up now".
+ 10. Baqi PCs par exe chalayen. Settings Admin ki taraf se khud aa jati hain.
+
+Kya hota hai
+  - Program jo bhi file badalta hai uski copy foran PC 2 ke Data folder mein jati hai.
+  - Koi haath se file badle ya delete kare (ya poora folder) -> 15 second ke andar last saved copy wapas.
+  - Har N minute baad (agar kuch badla ho) poore data folder ki dated copy: PC2\EnrollBackup\Snapshots\2026-12-22_1030 ...
+  - Har din pehle Admin sign in kare (KISI BHI PC par). Us ke baad usi din sab PCs par users sign in kar sakte hain.
+    Admin ke sign in se pehle users ko message milta hai. Agle din phir Admin pehle.
+  - Admin ke ilawa baqi users ko sirf Dashboard dikhta hai (Sourcing tab nahi).
+  - Daily Leave Status Report email: pehle jaisa poora leave record + data folder ki SAARI files (zip).
+
+Wapas lana (restore)
+  - Poori file: PC2\EnrollBackup\Data (latest) ya Snapshots\<tareekh> se Z:\...\Data mein copy karein.
