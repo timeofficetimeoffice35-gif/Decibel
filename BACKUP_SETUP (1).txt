@@ -43,3 +43,14 @@ Kya hota hai
 
 Wapas lana (restore)
   - Poori file: PC2\EnrollBackup\Data (latest) ya Snapshots\<tareekh> se Z:\...\Data mein copy karein.
+
+NEW (23 Dec 2026)
+  - ENCRYPTION FIX: an old name clash in the program (_enc) made the encryption crash silently, so users.json / activity.jsonl stayed readable.
+    Fixed. After this update the Admin signs in (or presses  Sourcing > Login > "Encrypt data folder now")  and everything is encrypted.
+  - Paid OT File (Dashboard): Emp ID | Attendance Date | Calculated OverTime. Employees listed there get NO CPL balance entitlement for that date
+    (the row goes to the rejection file: "Overtime already paid").
+  - Status Board is fixed at the bottom of the Dashboard: Work Hour Report, Leave Balance Report, Paid OT.
+  - Downloads are saved by themselves, no "Save as" question, the name has the date and time:
+       <Reports folder>\Templates\Leave Posting Template_YYYYMMDD_HHMMSS.xlsx
+       <Reports folder>\CPL Balance\CP_Balance_Rejection_... / AVC_Upload_... / CP_Balance_Table_...
+       <Reports folder>\Leave Posting\Leave_Posting_Rejection_Report_YYYYMMDD_HHMMSS.xlsx  (saved after every finished run)
