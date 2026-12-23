@@ -54,3 +54,18 @@ NEW (23 Dec 2026)
        <Reports folder>\Templates\Leave Posting Template_YYYYMMDD_HHMMSS.xlsx
        <Reports folder>\CPL Balance\CP_Balance_Rejection_... / AVC_Upload_... / CP_Balance_Table_...
        <Reports folder>\Leave Posting\Leave_Posting_Rejection_Report_YYYYMMDD_HHMMSS.xlsx  (saved after every finished run)
+
+UPDATE 2 (23 Dec 2026)
+  - Status Board is ONE line at the bottom of the Dashboard (Work Hour Report | Leave Balance Report | Paid OT). Hover a status to see the full text.
+  - "Update Paid OT File" button: Sourcing > Verification reports (tick "Verification reports" to see it). Admin only.
+  - ALL files of the program are encrypted now, except the Excel files from Decibel (reports, employee list) and the Excel files the program makes for the user:
+      Shared data folder : users.json, keys.json, activity.jsonl, mail_state.json, paid_ot.json, tamper.log, Backup copies, .bak, Snapshots
+      This PC (%APPDATA%\EnrollSync): config.json, access.dat, leaveuplift_done.json, roster_done.json, leaveuplift_log.csv, roster_log.csv,
+                                      server_check.log, last_*.html / last_*.txt (Decibel page dumps)
+    The files of this PC are opened with a key of the Windows user (Windows DPAPI, file local.key). If the exe is run by ANOTHER Windows user, or the files are copied to another PC,
+    they cannot be opened: the program starts with empty settings (like a new PC) and the old key is kept as local.key.old_...
+  - Admin: Sourcing > Login > "Export diagnostics (readable zip)" opens the encrypted dumps / logs into one zip for the program owner.
+
+UPDATE 3 (23 Dec 2026)
+  - Template and status / progress / rejection files: the folder is asked ONLY the first time on a PC, then every download goes to the same folder.
+    The button "Download folder" (Dashboard, next to Download Template) changes it. If the saved folder disappears, the program asks again.
