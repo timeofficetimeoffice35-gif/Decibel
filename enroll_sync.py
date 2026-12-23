@@ -1042,11 +1042,12 @@ def users_signin(uid, pw):
     if not ok and rec.get('role') == 'admin' and (check_password(pw) or check_master(pw)): ok = True      # way back in if the Admin password is forgotten: the program password
     if not ok: return None, 'wrong', ''
     note = ''
-    if _crypto_ok() and rec.get('role') == 'admin' and rec.get('status') == 'approved' and _pw_ok(rec, pw):          # data of the older version: the Admin's sign-in encrypts everything
+    if rec.get('role') == 'admin' and rec.get('status') == 'approved' and _pw_ok(rec, pw) and not _crypto_ok(): note = 'The data folder is NOT encrypted: ' + crypto_diag()
+    elif _crypto_ok() and rec.get('role') == 'admin' and rec.get('status') == 'approved' and _pw_ok(rec, pw):          # data of the older version: the Admin's sign-in encrypts everything
         try:
             rkey = crypto_migrate(rec['id'], pw, d); rec = users_read()['users'].get(uk) or rec
             note = 'All data in the server folder is encrypted now. From now on everybody opens it with his own password.\n\nRECOVERY KEY - write it down and keep it safe.\nIt is the only way back if the Admin password is forgotten:\n\n' + rkey
-        except Exception as e: log(f'Encryption of the data failed: {e}'); CRY['dk'] = None
+        except Exception as e: log(f'Encryption of the data failed: {e}'); CRY['dk'] = None; note = f'The data folder could NOT be encrypted ({e}). It is still readable. Please send the log file to the program owner.'
     return rec, '', note
 
 
@@ -3057,6 +3058,7 @@ us_prot_v = tk.StringVar()
 _pr = tk.Frame(l1, bg='white'); _pr.pack(fill='x', pady=(0, 6))
 _pb = ttk.Button(_pr, text='Set / change protection password', command=lambda: ui_prot_set()); _pb.pack(side='left'); ADMIN_W.add(str(_pb))
 tk.Label(_pr, textvariable=us_prot_v, bg='white', fg=MUTED, font=('Segoe UI', 9)).pack(side='left', padx=10)
+_be = ttk.Button(l1, text='Encrypt data folder now', command=lambda: ui_encrypt_now()); _be.pack(anchor='w', pady=(0, 6)); ADMIN_W.add(str(_be))
 # ---- Backup settings (PC 2)
 bk_dir_v, bk_min_v, bk_keep_v, bk_msg_v = tk.StringVar(), tk.StringVar(value='30'), tk.StringVar(value='30'), tk.StringVar()
 tk.Frame(l1, bg=LINE, height=1).pack(fill='x', pady=(4, 8))
@@ -3089,7 +3091,7 @@ def enc_status():
     """One line for the Users panel: is the data folder encrypted?"""
     if _crypto_on(): return 'Data folder: ENCRYPTED - every user opens it with his own password.'
     if _crypto_ok(): return 'Data folder: not encrypted yet - everything is encrypted when the Admin signs in.'
-    return "Data folder: NOT encrypted - this exe has no 'cryptography' package (rebuild the exe with it, see README)."
+    return 'Data folder: NOT encrypted - ' + crypto_diag()
 
 
 def choose_shared_dir(parent=None):
@@ -3357,7 +3359,7 @@ _CELL = re.compile(r'<t[dh][^>]*>(.*?)</t[dh]>', re.S | re.I)
 _TAG = re.compile(r'<[^>]+>')
 
 
-def _enc(head):
+def _text_enc(head):
     return 'utf-16' if head[:2] in (b'\xff\xfe', b'\xfe\xff') else 'utf-8-sig'
 
 
@@ -3557,7 +3559,7 @@ def iter_rows(path):
         return xlsx_rows(path)
     if head[:4] == b'\xd0\xcf\x11\xe0':
         return xls_rows(path)
-    enc = _enc(head)
+    enc = _text_enc(head)
     probe = head.decode(enc if enc == 'utf-16' else 'utf-8', 'ignore').lstrip('\ufeff \t\r\n\x00').lower()
     if probe.startswith(('<html', '<!doctype', '<table', '<?xml', '<meta', '<head', '<body')) or '<table' in probe[:3000]:
         return html_rows(path, enc)
@@ -4918,6 +4920,7 @@ def lp_stage1(path, upl=True):
                 if not upl: continue                                                                 # CPL Balance only: other leave types are not touched
                 d = lp_date(r['leave']); items.append({'avc': [r['id'], lp_us(r['leave']), r['type'], r['ot']], 'cp': False, 'status': 'Other leave', 'show': [r['id'], fd(d, r['leave']), fd(d, r['leave']), '1'], 'src': r}); continue
             if not r['od']: rj(r, 'OT Date missing / invalid'); continue
+            if paid_ot_is(r['id'], r['od']): rj(r, 'Overtime already paid (Paid OT file) - no CPL balance entitlement'); continue
             k = lp_key(r['id'], r['od']); g = avail.get(k); was = k in posted
             if g is None: rj(r, 'CPL already availed against this OT' if was else 'Overtime Not found'); continue
             ok_, why_ = lp_cpl_check(g, was)
@@ -5366,11 +5369,10 @@ def lp_gate_ok():
 
 def lp_template():
     if not lp_gate_ok(): return
-    path = filedialog.asksaveasfilename(parent=root, title='Save the template', defaultextension='.xlsx', initialfile='Leave Posting Template.xlsx', filetypes=[('Excel', '*.xlsx')])
-    if not path: return
-    try: lp_write_template(path)
+    d = os.path.join(rep_folder(), 'Templates'); path = os.path.join(d, f'Leave Posting Template_{datetime.now():%Y%m%d_%H%M%S}.xlsx')          # saved by itself, no question
+    try: os.makedirs(d, exist_ok=True); lp_write_template(path)
     except Exception as e: messagebox.showerror('Download Template', f'The template could not be saved:\n{e}', parent=root); return
-    lp_say(f'Template saved: {path}', GREEN)
+    LP_STATE['out'] = d; lp_say(f'Template saved: {path}', GREEN)
     try: os.startfile(path)
     except Exception: pass
 
@@ -5379,8 +5381,7 @@ def lp_export_grid():
     """Export to Excel: the CPL Entitlement grid of the last run (text box values incl. the CPL balance fix), like CP_Balance_Table.xls of the bookmarklet."""
     ctx = LP_STATE.get('ctx'); t = lp_grid_table(ctx['page'], ctx['over']) if ctx else None
     if not t or not t[1]: messagebox.showinfo('Export to Excel', 'Table not found - please choose the template file first (the table appears after GET).', parent=root); return
-    path = filedialog.asksaveasfilename(parent=root, title='Save the CPL Entitlement table', defaultextension='.xlsx', initialfile=f'CP_Balance_Table_{datetime.now():%Y%m%d_%H%M}.xlsx', filetypes=[('Excel', '*.xlsx')])
-    if not path: return
+    d = os.path.join(rep_folder(), 'CPL Balance'); os.makedirs(d, exist_ok=True); path = os.path.join(d, f'CP_Balance_Table_{datetime.now():%Y%m%d_%H%M%S}.xlsx')
     head = t[0] or [f'Col {i + 1}' for i in range(max(len(r) for r in t[1]))]
     try: lp_write_table(path, head, t[1])
     except Exception as e: messagebox.showerror('Export to Excel', f'The file could not be saved:\n{e}', parent=root); return
@@ -5482,7 +5483,7 @@ LP_CPL_ST = {'Selected': 'Processing', 'Saved': 'CPL Balance Open', 'Not confirm
 LP_LV_ST = {'Uplifted': 'Leave Posted', 'Posting ...': 'Processing', 'Awaiting verification': 'Processing'}
 
 
-LP_SHORT = (('already availed', 'CPL Already Availed'), ('already entered', 'Already Entered'), ('posting failed', 'Posting Failed'), ('save failed', 'Save Failed'), ('already posted', 'Already Posted'),
+LP_SHORT = (('overtime already paid', 'Overtime Already Paid'), ('already availed', 'CPL Already Availed'), ('already entered', 'Already Entered'), ('posting failed', 'Posting Failed'), ('save failed', 'Save Failed'), ('already posted', 'Already Posted'),
             ('no record in wh', 'No WH Record'), ('not applicable', 'Not Applicable'), ('duplicate', 'Duplicate'), ('ot date missing', 'OT Date Missing'),
             ('overtime not found', 'Overtime Not Found'), ('cpl balance not opened', 'CPL Balance Not Opened'), ('not confirmed', 'CPL Balance Open'),
             ('date is not readable', 'Invalid Date'), ('lb report:', 'LB Report Error'), ('not found in the lb report', 'Not in LB Report'),
@@ -5542,8 +5543,7 @@ def lp_download_report(kind):
     elif kind == 'reject': head, rows, stub = ['Emp ID', 'Leave Type', 'From Date', 'To Date', 'Rejected At', 'Rejection', 'Full Reason', 'Remarks', 'Workhour Remarks', 'Leave Balance'], lp_reject_report(), 'Leave_Posting_Rejection_Report'
     else: head, rows, stub = ['Emp ID', 'From Date', 'To Date', 'Leave Type', 'Status', 'Remarks', 'Workhour Remarks', 'Leave Balance'], lp_leave_report(), 'Leave_Posting_Progress_Report'
     if not rows: messagebox.showinfo('Progress Report', 'There are no rejected rows.' if kind == 'reject' else 'No data yet - choose the template file first.', parent=root); return
-    path = filedialog.asksaveasfilename(parent=root, title='Save the progress report', defaultextension='.xlsx', initialfile=f'{stub}_{datetime.now():%Y%m%d_%H%M}.xlsx', filetypes=[('Excel', '*.xlsx')])
-    if not path: return
+    d = os.path.join(rep_folder(), 'Leave Posting'); os.makedirs(d, exist_ok=True); path = os.path.join(d, f'{stub}_{datetime.now():%Y%m%d_%H%M%S}.xlsx')
     try: lp_write_table(path, head, rows)
     except Exception as e: messagebox.showerror('Progress Report', f'The file could not be saved:\n{e}', parent=root); return
     messagebox.showinfo('Progress Report', f'{len(rows)} row(s) saved:\n{path}', parent=root)
@@ -6707,7 +6707,7 @@ def decibel_login_gate():
 
 
 # ===== PC 2 backup: live copy + timed snapshots + automatic put-back, Admin-first sign-in, Dashboard-only for users, e-mail with all folder files =====
-BK_FILES = ('keys.json', 'users.json', 'mail_state.json')
+BK_FILES = ('keys.json', 'users.json', 'mail_state.json', 'paid_ot.json')
 BK_PENDING, BK_SEEN, BK_CACHE, BK_STATUS = set(), set(), {'t': 0.0, 'v': None}, {'live': '', 'snap': '', 'err': ''}
 BK_DEFAULT = {'dir': '', 'min': 30, 'keep': 30}
 
@@ -6803,7 +6803,7 @@ def bk_activity():
 def bk_restore_missing(startup=False):
     d = bk_dir()
     if not d: return
-    for n in ('keys.json', 'users.json', 'mail_state.json', 'activity.jsonl'):     # keys.json first
+    for n in ('keys.json', 'users.json', 'mail_state.json', 'paid_ot.json', 'activity.jsonl'):     # keys.json first
         path = os.path.join(shared_dir(), n)                  # shared_dir() makes the folder again
         if os.path.isfile(path): BK_SEEN.add(n); continue
         if not startup and n not in BK_SEEN: continue
@@ -7053,6 +7053,210 @@ def data_backup_attach():
         files = [p for p in files if p != 'activity.jsonl']; data, note = build(files), ' (activity.jsonl was left out - too big for e-mail, back it up from the folder)'
     if len(data) > 18 * 1024 * 1024: return [], '\nData backup: not attached (too big for e-mail).\n'
     return [(f'LeaveUploader_Data_Backup_{date.today():%Y%m%d}.zip', data)], f'\nData backup (encrypted): {len(files)} file(s) of the data folder are attached{note}.\n' + 'Files: ' + ', '.join(files[:25]) + ('' if len(files) <= 25 else ' ...') + '\nKeep this mail: it is the copy if the Data folder is ever deleted.\n'
+
+
+# ===== Paid OT file (no CPL entitlement for paid overtime), Status Board on the Dashboard, automatic downloads, encryption helpers =====
+def crypto_diag():
+    """Why encryption cannot be used here (one line for the Admin)."""
+    try: from cryptography.hazmat.primitives.ciphers.aead import AESGCM  # noqa: F401
+    except Exception as e: return f'AES-GCM is not available ({e})'
+    try: from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey  # noqa: F401
+    except Exception as e: return f'X25519 is not available ({e})'
+    if not hasattr(hashlib, 'scrypt'): return "the Python of this exe has no scrypt (hashlib.scrypt) - build the exe with a Python that includes OpenSSL"
+    return 'unknown reason - see the log file'
+
+
+def ui_encrypt_now():
+    if not SESSION.get('admin'): messagebox.showinfo('Encryption', 'Only the Admin can do this.', parent=root); return
+    if _crypto_on(): messagebox.showinfo('Encryption', 'The data folder is already encrypted.', parent=root); return
+    if not _crypto_ok(): messagebox.showerror('Encryption', 'Encryption is not available here: ' + crypto_diag(), parent=root); return
+    if not messagebox.askyesno('Encrypt data folder', 'Every file of the data folder (users, records, mail state ...) will be encrypted now.\n\nMake sure nobody else is using the program on another PC.\n\nContinue?', parent=root): return
+    pw = simpledialog.askstring('Encrypt data folder', 'Enter your Admin password to confirm:', show='*', parent=root)
+    if not pw: return
+    try:
+        d = users_read(); rec = d['users'].get(ukey(SESSION.get('id', '')))
+        if not rec or rec.get('role') != 'admin' or not _pw_ok(rec, pw): messagebox.showerror('Encryption', 'Wrong password.', parent=root); return
+        rkey = crypto_migrate(rec['id'], pw, d)
+    except Exception as e:
+        log(f'Encryption of the data failed: {e}'); CRY['dk'] = None
+        messagebox.showerror('Encryption', f'The data folder could not be encrypted:\n{e}\n\nPlease send the log file to the program owner.', parent=root); return
+    try: root.clipboard_clear(); root.clipboard_append(rkey)
+    except Exception: pass
+    messagebox.showinfo('Encrypted', 'All data in the server folder is encrypted now. From now on everybody opens it with his own password.\n\nRECOVERY KEY - write it down and keep it safe (it is also copied to the clipboard).\nIt is the only way back if the Admin password is forgotten:\n\n' + rkey, parent=root)
+    users_refresh()
+
+
+# ---- Paid OT file: Emp ID | Attendance Date | Calculated OverTime. A paid overtime of an employee on a date gets NO CPL balance entitlement.
+PAID_NAME = 'paid_ot.json'
+PAID = {'sig': None, 'rows': [], 'keys': set(), 'meta': {}}
+
+
+def paid_path(): return os.path.join(shared_dir(), PAID_NAME)
+
+
+def paid_ot_load(force=False):
+    p = paid_path()
+    try: st = os.stat(p); sig = (st.st_mtime_ns, st.st_size)
+    except OSError: PAID.update(sig=None, rows=[], keys=set(), meta={}); return PAID
+    if not force and PAID['sig'] == sig: return PAID
+    d = _read_file(p)
+    if d is None: raise ValueError('The Paid OT list of the data folder is damaged or was changed - it was not used. The Admin has to load the Paid OT file again.')
+    rows = d.get('rows') or []
+    PAID.update(sig=sig, rows=rows, meta=d.get('meta') or {}, keys={lp_key(r[0], date.fromisoformat(r[1])) for r in rows})
+    return PAID
+
+
+def paid_ot_is(emp, d):
+    """True when this employee's overtime of that date is in the Paid OT list."""
+    return bool(d) and lp_key(lu_cell(emp).upper(), d) in paid_ot_load()['keys']
+
+
+def _ot_txt(v):
+    import datetime as _dtm
+    if isinstance(v, (_dtm.datetime, _dtm.time)): return v.strftime('%H:%M')
+    if isinstance(v, (int, float)) and 0 <= v < 1: m = round(v * 1440); return f'{m // 60:02d}:{m % 60:02d}'
+    s = lu_cell(v); m = re.match(r'^(\d{1,3}):(\d{2})', s)
+    if m: return f'{int(m[1]):02d}:{m[2]}'
+    try: f = float(s)                                                  # an Excel time / duration arrives as a fraction of a day (0.338 = 08:07)
+    except ValueError: return s
+    if 0 <= f < 10: mm = round(f * 1440); return f'{mm // 60:02d}:{mm % 60:02d}'
+    return s
+
+
+def paid_ot_parse(path):
+    """-> (rows [emp, 'YYYY-MM-DD', 'HH:MM'], number of rows skipped)."""
+    reader = iter_rows(path)
+    try: raw = [list(r) for r in reader]
+    finally:
+        try: reader.close()
+        except Exception: pass
+    raw = [r for r in raw if any(str(c if c is not None else '').strip() for c in r)]
+    if not raw: raise ValueError('the file is empty')
+    head = [lu_cell(c).lower() for c in raw[0]]
+
+    def col(key, default):
+        return next((i for i, h in enumerate(head) if key in h), default)
+    ci, cd = col('emp', 0), col('date', 1); co = col('over', col('ot', 2))
+    start = 0 if (lp_date(raw[0][cd] if cd < len(raw[0]) else '') and not any('date' in h for h in head)) else 1
+    out, skipped = {}, 0
+    for r in raw[start:]:
+        r = list(r) + [''] * 3
+        emp, d = lu_cell(r[ci]).upper(), lp_date(r[cd])
+        if not emp or not d: skipped += 1; continue
+        out[(emp, d.isoformat())] = [emp, d.isoformat(), _ot_txt(r[co])]
+    return list(out.values()), skipped
+
+
+def paid_ot_save(new_rows, replace):
+    p = paid_path(); cur = {}
+    with _FLock(p):
+        if not replace:
+            for r in paid_ot_load(True)['rows']: cur[(r[0], r[1])] = r
+        added = changed = 0
+        for r in new_rows:
+            k = (r[0], r[1])
+            if k in cur: changed += cur[k][2] != r[2]
+            else: added += 1
+            cur[k] = r
+        rows = sorted(cur.values(), key=lambda r: (r[1], r[0]))
+        _write_file(p, {'rows': rows, 'meta': {'updated': _now(), 'by': SESSION.get('id', ''), 'pc': socket.gethostname(), 'count': len(rows)}})
+    paid_ot_load(True)
+    return added, changed, len(rows)
+
+
+def ui_paid_ot():
+    path = filedialog.askopenfilename(parent=root, title='Choose the processed overtime file (Excel / CSV)', filetypes=[('Excel / CSV', '*.xlsx *.xls *.csv'), ('All files', '*.*')])
+    if not path: return
+    try: rows, skipped = paid_ot_parse(path)
+    except Exception as e: messagebox.showerror('Paid OT file', f'The file could not be read:\n{e}', parent=root); return
+    if not rows: messagebox.showwarning('Paid OT file', 'No valid row found.\n\nColumns: Emp ID, Attendance Date, Calculated OverTime.', parent=root); return
+    try: cur = len(paid_ot_load(True)['rows'])
+    except Exception: cur = 0
+    d1, d2 = min(r[1] for r in rows), max(r[1] for r in rows)
+    msg = f'{len(rows)} paid overtime row(s) found  ({d1} to {d2})' + (f', {skipped} row(s) without a valid Emp ID / date were skipped' if skipped else '') + '.\n\n'
+    if cur:
+        a = messagebox.askyesnocancel('Paid OT file', msg + f'The list holds {cur} row(s) now.\n\nYes = ADD these rows to the list\nNo = REPLACE the whole list with this file\nCancel = do nothing', parent=root)
+        if a is None: return
+        replace = not a
+    else:
+        if not messagebox.askyesno('Paid OT file', msg + 'Load these rows?', parent=root): return
+        replace = False
+    try: added, changed, total = paid_ot_save(rows, replace)
+    except Exception as e: messagebox.showerror('Paid OT file', f'The list could not be saved:\n{e}', parent=root); return
+    log(f'Paid OT file {os.path.basename(path)}: {added} new, {changed} changed, {total} in the list ({"replaced" if replace else "added"}) by {SESSION.get("id", "")}')
+    _dboard_update()
+    messagebox.showinfo('Paid OT file', f'Paid OT list updated:  {added} new, {changed} changed.  Total {total} row(s).\n\nFrom now on no CPL balance is opened for these employees on these dates.', parent=root)
+
+
+ttk.Button(lp_bar, text='Paid OT File', command=ui_paid_ot).pack(side='left', padx=(14, 0))
+
+
+# ---- Status Board at the bottom of the Dashboard (fixed): Work Hour report, Leave Balance report, Paid OT
+def _po_status():
+    try: st = paid_ot_load()
+    except Exception as e: return '-', '\u274c', ERROR_RED, str(e)
+    rows = st['rows']
+    if not rows: return '-', '\u274c', ERROR_RED, 'No Paid OT file loaded yet - press "Paid OT File" (until then paid overtime is not blocked).'
+    try: when = f'{datetime.fromtimestamp(os.path.getmtime(paid_path())):%d %b %Y %H:%M}'
+    except OSError: when = '-'
+    return when, '\u2714', GREEN, f"Updated: {len(rows)} paid overtime record(s), {min(r[1] for r in rows)} to {max(r[1] for r in rows)}"
+
+
+db_o, db_b = make_card(tab_dash, None, px=12, py=6)
+try: db_o.pack(side='bottom', fill='x', padx=14, pady=(4, 8), before=tab_dash.pack_slaves()[0])
+except Exception: db_o.pack(side='bottom', fill='x', padx=14, pady=(4, 8))
+tk.Label(db_b, text='Status Board', font=FB, fg=INK, bg='white').grid(row=0, column=0, sticky='w', padx=(0, 18))
+for _c, _t in enumerate(('Last updated', 'Status', 'Details'), 1): tk.Label(db_b, text=_t, font=('Segoe UI', 9), fg=MUTED, bg='white').grid(row=0, column=_c, sticky='w', padx=(0, 18))
+db_b.columnconfigure(3, weight=1)
+DBOARD = {}
+for _r, (_k, _n) in enumerate((('WH', 'Work Hour Report'), ('LB', 'Leave Balance Report'), ('PO', 'Paid OT')), 1):
+    tk.Label(db_b, text=_n, font=FN, fg=INK, bg='white').grid(row=_r, column=0, sticky='w', padx=(0, 18))
+    _t = tk.Label(db_b, text='-', font=FN, fg=INK, bg='white', width=18, anchor='w'); _t.grid(row=_r, column=1, sticky='w', padx=(0, 18))
+    _m = tk.Label(db_b, text='\u274c', font=('Segoe UI Symbol', 11), fg=ERROR_RED, bg='white'); _m.grid(row=_r, column=2, padx=(0, 18))
+    _d = tk.Label(db_b, text='', font=('Segoe UI', 9), fg=MUTED, bg='white', anchor='w', justify='left', width=1); _d.grid(row=_r, column=3, sticky='ew')
+    _d.bind('<Configure>', lambda e: e.widget.config(wraplength=max(100, e.width - 6)))
+    DBOARD[_k] = (_t, _m, _d)
+
+
+def _dboard_update():
+    for k, (t, m, d) in DBOARD.items():
+        try: when, mark, col, text = _po_status() if k == 'PO' else status_row(k)
+        except Exception: continue
+        t.config(text=when); m.config(text=mark, fg=col); d.config(text=' '.join(text.split()), fg=col if col == ERROR_RED else MUTED)
+
+
+_board_update_orig = board_update
+
+
+def board_update():
+    _board_update_orig(); _dboard_update()
+
+
+# ---- The rejection file of every finished run is saved by itself (Reports folder \ Leave Posting), the name has the date and time
+LP_REJ_HEAD = ['Emp ID', 'Leave Type', 'From Date', 'To Date', 'Rejected At', 'Rejection', 'Full Reason', 'Remarks', 'Workhour Remarks', 'Leave Balance']
+
+
+def lp_auto_reject():
+    rows = lp_reject_report()
+    if not rows: return
+    d = os.path.join(rep_folder(), 'Leave Posting'); os.makedirs(d, exist_ok=True)
+    fp = os.path.join(d, f'Leave_Posting_Rejection_Report_{datetime.now():%Y%m%d_%H%M%S}.xlsx'); lp_write_table(fp, LP_REJ_HEAD, rows)
+    LP_STATE['out'] = d; log(f'Leave Posting: rejection file saved automatically ({len(rows)} row(s)): {fp}')
+    try: lp_out.config(text=lp_out.cget('text') + f'   |   Rejection file saved ({len(rows)})', cursor='hand2')
+    except Exception: pass
+
+
+_act_snapshot_orig = act_snapshot
+
+
+def act_snapshot():
+    _act_snapshot_orig()
+    try: lp_auto_reject()
+    except Exception as e: log(f'Leave Posting: the rejection file could not be saved automatically: {e}')
+
+
+try: _dboard_update()
+except Exception: pass
 
 
 root.protocol('WM_DELETE_WINDOW', lambda: (root.iconify(), log('The window cannot be closed - it was minimized. To exit use the Exit button (password).')))
