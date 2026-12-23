@@ -246,7 +246,7 @@ def check_master(p): return hmac.compare_digest(_hash(p, PW_SALT), PW_HASH)
 
 def _custom():
     try:
-        with open(PW_FILE, encoding='utf-8') as f: d = json.load(f)
+        d = load_json(PW_FILE, None)
         return bytes.fromhex(d['salt']), d['hash']
     except Exception:
         return None
@@ -262,15 +262,180 @@ def set_password(p):
     salt = os.urandom(16); save_json(PW_FILE, {'salt': salt.hex(), 'hash': _hash(p, salt)})
 
 
+# ===== Local files of this PC (settings, passwords, logs, diagnostic pages) are encrypted with a key that only this Windows user can open (Windows DPAPI).
+# Not touched: the Excel files downloaded from Decibel (reports, employee list) and the Excel files the program makes for the user.
+import builtins as _bi
+LOCAL_MAGIC = b'ESENC1'
+LOCAL_JSON = ('config.json', 'snapshot.json', 'access.dat', 'leaveuplift_done.json', 'roster_done.json')
+LOCAL = {'key': None, 'why': '', 'tried': False}
+
+
+def _dpapi(data, protect):
+    """Windows Data Protection API: the blob can be opened only by the same Windows user on the same PC."""
+    if os.name != 'nt': return bytes(b ^ 0x5A for b in data)                 # not Windows (tests only)
+    import ctypes
+    from ctypes import wintypes as wt
+
+    class BLOB(ctypes.Structure): _fields_ = [('cbData', wt.DWORD), ('pbData', ctypes.POINTER(ctypes.c_char))]
+    buf = ctypes.create_string_buffer(data, len(data)); inb = BLOB(len(data), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char)))
+    ent = b'EnrollSync-local-v1'; ebuf = ctypes.create_string_buffer(ent, len(ent)); eb = BLOB(len(ent), ctypes.cast(ebuf, ctypes.POINTER(ctypes.c_char)))
+    out = BLOB(); f = ctypes.windll.crypt32.CryptProtectData if protect else ctypes.windll.crypt32.CryptUnprotectData
+    if not f(ctypes.byref(inb), None, ctypes.byref(eb), None, None, 0x01, ctypes.byref(out)): raise OSError('Windows could not ' + ('protect' if protect else 'open') + ' the local key')
+    try: return ctypes.string_at(out.pbData, out.cbData)
+    finally: ctypes.windll.kernel32.LocalFree(out.pbData)
+
+
+def local_key():
+    if LOCAL['tried']: return LOCAL['key']
+    LOCAL['tried'] = True; kp = os.path.join(APP, 'local.key')
+    try:
+        if os.path.isfile(kp):
+            with _bi.open(kp, 'rb') as f: raw = f.read()
+            try:
+                k = _dpapi(raw[4:], False) if raw[:4] == b'LK1\0' else b''
+                if len(k) == 32: LOCAL['key'] = k
+            except Exception: pass
+            if not LOCAL['key']:                                              # another Windows user / PC: the old files cannot be opened any more
+                try: os.replace(kp, kp + datetime.now().strftime('.old_%Y%m%d_%H%M%S'))
+                except OSError: pass
+        if not LOCAL['key']:
+            k = os.urandom(32); blob = _dpapi(k, True)
+            if _dpapi(blob, False) != k: raise OSError('the local key could not be verified')
+            with _bi.open(kp, 'wb') as f: f.write(b'LK1\0' + blob)
+            LOCAL['key'] = k
+    except Exception as e: LOCAL['key'], LOCAL['why'] = None, str(e)
+    return LOCAL['key']
+
+
+def _aead(key):
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    return AESGCM(key)
+
+
+def local_seal(data, key=None):
+    n = os.urandom(12); return LOCAL_MAGIC + n + _aead(key or local_key()).encrypt(n, bytes(data), b'EnrollSync')
+
+
+def local_open(blob, key=None):
+    return _aead(key or local_key()).decrypt(blob[6:18], blob[18:], b'EnrollSync')
+
+
+def _under_app(path):
+    try: return os.path.dirname(os.path.abspath(str(path))) == os.path.abspath(APP)
+    except Exception: return False
+
+
+def _local_kind(path, mode):
+    """Which files are written encrypted: ('block' = whole file, 'lines' = one encrypted record per line) or None."""
+    if 'r' in mode and '+' not in mode: return None
+    if not isinstance(path, (str, bytes, os.PathLike)): return None
+    p = os.fsdecode(path); b = os.path.basename(p).lower()
+    if b == 'tamper.log': return 'lines'
+    if not _under_app(p): return None
+    if b == 'server_check.log' or b.endswith('_log.csv'): return 'lines'
+    if b.startswith('last_') and b.endswith(('.html', '.htm', '.txt')): return 'block'
+    return None
+
+
+def _line_seal(text, path):
+    dk = CRY.get('dk') if os.path.basename(str(path)).lower() == 'tamper.log' and 'CRY' in globals() else None
+    key = dk or local_key()
+    if not key: return text
+    n = os.urandom(12); return ('ESL2:' if dk else 'ESL1:') + base64.b64encode(n + _aead(key).encrypt(n, text.encode('utf-8'), b'EnrollSync')).decode('ascii')
+
+
+def _line_open(line):
+    tag, body = line[:5], base64.b64decode(line[5:].strip()); n, c = body[:12], body[12:]
+    key = (CRY.get('dk') if tag == 'ESL2:' and 'CRY' in globals() else None) if tag == 'ESL2:' else local_key()
+    return _aead(key).decrypt(n, c, b'EnrollSync').decode('utf-8', 'replace')
+
+
+class _EncWriter:
+    """Looks like a file opened for writing; what is written is encrypted when it is closed."""
+    def __init__(self, path, mode, kind):
+        self.name, self.kind, self.append, self.buf, self.closed = os.fsdecode(path), kind, 'a' in mode, bytearray(), False
+
+    def write(self, s):
+        self.buf += s if isinstance(s, (bytes, bytearray)) else str(s).encode('utf-8'); return len(s)
+
+    def writelines(self, lines):
+        for x in lines: self.write(x)
+
+    def flush(self): pass
+    def writable(self): return True
+    def tell(self): return len(self.buf)
+
+    def close(self):
+        if self.closed: return
+        self.closed = True
+        try:
+            if self.kind == 'lines':
+                out = ''.join(_line_seal(l.rstrip('\r\n'), self.name) + '\n' for l in bytes(self.buf).decode('utf-8-sig', 'replace').splitlines() if l.strip())
+                with _bi.open(self.name, 'a' if self.append else 'w', encoding='utf-8') as f: f.write(out)
+            elif local_key():
+                tmp = self.name + '.tmp'
+                with _bi.open(tmp, 'wb') as f: f.write(local_seal(bytes(self.buf)))
+                os.replace(tmp, self.name)
+            else:
+                with _bi.open(self.name, 'wb') as f: f.write(bytes(self.buf))
+        except OSError: pass
+
+    def __enter__(self): return self
+    def __exit__(self, *a): self.close()
+    def __del__(self):
+        try: self.close()
+        except Exception: pass
+
+
+def open(file, mode='r', *args, **kw):                                         # noqa: A001  - the program's own open(): same as the normal one, except for its log / diagnostic files
+    kind = _local_kind(file, mode) if isinstance(mode, str) else None
+    if kind and (kind == 'lines' or local_key()): return _EncWriter(file, mode, kind)
+    return _bi.open(file, mode, *args, **kw)
+
+
+def local_migrate():
+    """Files that an older version left readable are encrypted once."""
+    try:
+        if not local_key(): return
+        for fn in os.listdir(APP):
+            p = os.path.join(APP, fn); b = fn.lower()
+            if not os.path.isfile(p): continue
+            if b.startswith('last_') and b.endswith(('.html', '.htm', '.txt')):
+                with _bi.open(p, 'rb') as f: raw = f.read()
+                if raw[:6] != LOCAL_MAGIC:
+                    with _bi.open(p, 'wb') as f: f.write(local_seal(raw))
+            elif b == 'server_check.log' or b.endswith('_log.csv'):
+                with _bi.open(p, encoding='utf-8-sig', errors='replace') as f: lines = [l.rstrip('\r\n') for l in f if l.strip()]
+                if any(not l.startswith(('ESL1:', 'ESL2:')) for l in lines):
+                    with _bi.open(p, 'w', encoding='utf-8') as f: f.write(''.join((l if l.startswith(('ESL1:', 'ESL2:')) else _line_seal(l, p)) + '\n' for l in lines))
+    except Exception: pass
+
+
+def local_status():
+    if local_key(): return "This PC's files (settings, passwords, logs, diagnostics): ENCRYPTED - only this Windows user can open them."
+    return "This PC's files (settings, logs, diagnostics): NOT encrypted - " + (LOCAL['why'] or 'unknown reason')
+
+
 def load_json(path, default):
     try:
-        with open(path, encoding='utf-8') as f: return json.load(f)
+        if _under_app(path) and os.path.basename(str(path)).lower() in LOCAL_JSON:
+            with _bi.open(path, 'rb') as f: raw = f.read()
+            if raw[:6] == LOCAL_MAGIC: return json.loads(local_open(raw).decode('utf-8'))
+            d = json.loads(raw.decode('utf-8-sig'))
+            try: save_json(path, d)                                           # an older, readable file: encrypted from now on
+            except Exception: pass
+            return d
+        with _bi.open(path, encoding='utf-8') as f: return json.load(f)
     except Exception:
         return default
 
 
 def save_json(path, data):
-    with open(path, 'w', encoding='utf-8') as f: json.dump(data, f)
+    if _under_app(path) and os.path.basename(str(path)).lower() in LOCAL_JSON and local_key():
+        tmp = str(path) + '.tmp'
+        with _bi.open(tmp, 'wb') as f: f.write(local_seal(json.dumps(data).encode('utf-8')))
+        os.replace(tmp, path); return
+    with _bi.open(path, 'w', encoding='utf-8') as f: json.dump(data, f)
 
 
 def _default_machines():
@@ -283,6 +448,7 @@ cfg = {'port': 4370, 'comm_key': 0, 'interval': 60, 'machines': None,
        'backup_dir': '', 'wh_url': 'https://mydecibel.com/TMS/OriginateAt02.aspx?AR=none&ReportIndex=846', 'lb_url': 'https://mydecibel.com/TMS/OriginateAt02.aspx?AR=none&ReportIndex=39',
        'dash_box': 'td.timeoffice@servis.com', 'dash_sec': 60, 'dash_days': 7, 'rep_dir': '', 'rep_auto': True, 'rep_min': 60,
        'mail_on': True, 'mail_to': '', 'mail_server': 'smtp.gmail.com', 'mail_port': 587, 'mail_user': '', 'mail_pass': '', 'mail_time': '20:00', 'mail_last': ''}
+local_migrate()
 cfg.update(load_json(CFG_FILE, {}))
 if 'reportindex=1839' in str(cfg.get('list_url', '')).lower(): cfg['list_url'] = 'https://mydecibel.com/EDM/Originate.aspx?AR=none&ReportIndex=278'      # old Attendance Register link -> new employee report (ReportIndex=278)
 cfg['list_url'] = cfg.get('list_url', '').replace('CustomAttendanceReport.aspx?&ReportIndex', 'CustomAttendanceReport.aspx?ReportIndex')   # old saved link -> link of the steps file
@@ -3058,7 +3224,9 @@ us_prot_v = tk.StringVar()
 _pr = tk.Frame(l1, bg='white'); _pr.pack(fill='x', pady=(0, 6))
 _pb = ttk.Button(_pr, text='Set / change protection password', command=lambda: ui_prot_set()); _pb.pack(side='left'); ADMIN_W.add(str(_pb))
 tk.Label(_pr, textvariable=us_prot_v, bg='white', fg=MUTED, font=('Segoe UI', 9)).pack(side='left', padx=10)
-_be = ttk.Button(l1, text='Encrypt data folder now', command=lambda: ui_encrypt_now()); _be.pack(anchor='w', pady=(0, 6)); ADMIN_W.add(str(_be))
+_br = tk.Frame(l1, bg='white'); _br.pack(anchor='w', pady=(0, 6))
+_be = ttk.Button(_br, text='Encrypt data folder now', command=lambda: ui_encrypt_now()); _be.pack(side='left'); ADMIN_W.add(str(_be))
+_bx = ttk.Button(_br, text='Export diagnostics (readable zip)', command=lambda: ui_export_diag()); _bx.pack(side='left', padx=(8, 0)); ADMIN_W.add(str(_bx))
 # ---- Backup settings (PC 2)
 bk_dir_v, bk_min_v, bk_keep_v, bk_msg_v = tk.StringVar(), tk.StringVar(value='30'), tk.StringVar(value='30'), tk.StringVar()
 tk.Frame(l1, bg=LINE, height=1).pack(fill='x', pady=(4, 8))
@@ -3089,9 +3257,9 @@ list_box = tk.Frame(l1, bg='white'); list_box.pack(fill='x')
 
 def enc_status():
     """One line for the Users panel: is the data folder encrypted?"""
-    if _crypto_on(): return 'Data folder: ENCRYPTED - every user opens it with his own password.'
-    if _crypto_ok(): return 'Data folder: not encrypted yet - everything is encrypted when the Admin signs in.'
-    return 'Data folder: NOT encrypted - ' + crypto_diag()
+    if _crypto_on(): return 'Data folder: ENCRYPTED - every user opens it with his own password.\n' + local_status()
+    if _crypto_ok(): return 'Data folder: not encrypted yet - everything is encrypted when the Admin signs in.\n' + local_status()
+    return 'Data folder: NOT encrypted - ' + crypto_diag() + '\n' + local_status()
 
 
 def choose_shared_dir(parent=None):
@@ -5369,7 +5537,9 @@ def lp_gate_ok():
 
 def lp_template():
     if not lp_gate_ok(): return
-    d = os.path.join(rep_folder(), 'Templates'); path = os.path.join(d, f'Leave Posting Template_{datetime.now():%Y%m%d_%H%M%S}.xlsx')          # saved by itself, no question
+    d = dl_folder()                                                                                 # asked once on this PC, then always the same folder
+    if not d: return
+    path = os.path.join(d, f'Leave Posting Template_{datetime.now():%Y%m%d_%H%M%S}.xlsx')
     try: os.makedirs(d, exist_ok=True); lp_write_template(path)
     except Exception as e: messagebox.showerror('Download Template', f'The template could not be saved:\n{e}', parent=root); return
     LP_STATE['out'] = d; lp_say(f'Template saved: {path}', GREEN)
@@ -5381,7 +5551,9 @@ def lp_export_grid():
     """Export to Excel: the CPL Entitlement grid of the last run (text box values incl. the CPL balance fix), like CP_Balance_Table.xls of the bookmarklet."""
     ctx = LP_STATE.get('ctx'); t = lp_grid_table(ctx['page'], ctx['over']) if ctx else None
     if not t or not t[1]: messagebox.showinfo('Export to Excel', 'Table not found - please choose the template file first (the table appears after GET).', parent=root); return
-    d = os.path.join(rep_folder(), 'CPL Balance'); os.makedirs(d, exist_ok=True); path = os.path.join(d, f'CP_Balance_Table_{datetime.now():%Y%m%d_%H%M%S}.xlsx')
+    d = dl_folder()
+    if not d: return
+    path = os.path.join(d, f'CP_Balance_Table_{datetime.now():%Y%m%d_%H%M%S}.xlsx')
     head = t[0] or [f'Col {i + 1}' for i in range(max(len(r) for r in t[1]))]
     try: lp_write_table(path, head, t[1])
     except Exception as e: messagebox.showerror('Export to Excel', f'The file could not be saved:\n{e}', parent=root); return
@@ -5543,7 +5715,9 @@ def lp_download_report(kind):
     elif kind == 'reject': head, rows, stub = ['Emp ID', 'Leave Type', 'From Date', 'To Date', 'Rejected At', 'Rejection', 'Full Reason', 'Remarks', 'Workhour Remarks', 'Leave Balance'], lp_reject_report(), 'Leave_Posting_Rejection_Report'
     else: head, rows, stub = ['Emp ID', 'From Date', 'To Date', 'Leave Type', 'Status', 'Remarks', 'Workhour Remarks', 'Leave Balance'], lp_leave_report(), 'Leave_Posting_Progress_Report'
     if not rows: messagebox.showinfo('Progress Report', 'There are no rejected rows.' if kind == 'reject' else 'No data yet - choose the template file first.', parent=root); return
-    d = os.path.join(rep_folder(), 'Leave Posting'); os.makedirs(d, exist_ok=True); path = os.path.join(d, f'{stub}_{datetime.now():%Y%m%d_%H%M%S}.xlsx')
+    d = dl_folder()
+    if not d: return
+    path = os.path.join(d, f'{stub}_{datetime.now():%Y%m%d_%H%M%S}.xlsx')
     try: lp_write_table(path, head, rows)
     except Exception as e: messagebox.showerror('Progress Report', f'The file could not be saved:\n{e}', parent=root); return
     messagebox.showinfo('Progress Report', f'{len(rows)} row(s) saved:\n{path}', parent=root)
@@ -7188,41 +7362,70 @@ def ui_paid_ot():
     messagebox.showinfo('Paid OT file', f'Paid OT list updated:  {added} new, {changed} changed.  Total {total} row(s).\n\nFrom now on no CPL balance is opened for these employees on these dates.', parent=root)
 
 
-ttk.Button(lp_bar, text='Paid OT File', command=ui_paid_ot).pack(side='left', padx=(14, 0))
+# ---- Paid OT file button: Sourcing tab, "Verification reports" card
+tk.Frame(v1, bg=LINE, height=1).pack(fill='x', pady=(10, 8))
+_pr = tk.Frame(v1, bg='white'); _pr.pack(fill='x')
+tk.Label(_pr, text='Paid OT file', font=FB, fg=INK, bg='white', width=14, anchor='w').pack(side='left')
+_pob = ttk.Button(_pr, text='Update Paid OT File', command=ui_paid_ot); _pob.pack(side='left'); ADMIN_W.add(str(_pob))
+po_msg_v = tk.StringVar(); tk.Label(_pr, textvariable=po_msg_v, font=('Segoe UI', 9), fg=MUTED, bg='white', anchor='w', justify='left').pack(side='left', padx=(14, 0))
+note(v1, 'Excel / CSV with the columns  Emp ID | Attendance Date | Calculated OverTime  (the processed overtime). For an employee and a date that are in this list NO CPL balance entitlement is opened; '
+         'the row goes to the rejection file ("Overtime already paid"). The list is kept encrypted in the shared data folder, so every PC uses the same one.').pack(anchor='w', pady=(6, 0))
 
 
-# ---- Status Board at the bottom of the Dashboard (fixed): Work Hour report, Leave Balance report, Paid OT
+# ---- Status Board: ONE line at the bottom of the Dashboard (fixed): Work Hour report, Leave Balance report, Paid OT
 def _po_status():
     try: st = paid_ot_load()
     except Exception as e: return '-', '\u274c', ERROR_RED, str(e)
     rows = st['rows']
-    if not rows: return '-', '\u274c', ERROR_RED, 'No Paid OT file loaded yet - press "Paid OT File" (until then paid overtime is not blocked).'
+    if not rows: return '-', '\u274c', ERROR_RED, 'No Paid OT file loaded yet - the Admin loads it in Sourcing > Verification reports (until then paid overtime is not blocked).'
     try: when = f'{datetime.fromtimestamp(os.path.getmtime(paid_path())):%d %b %Y %H:%M}'
     except OSError: when = '-'
-    return when, '\u2714', GREEN, f"Updated: {len(rows)} paid overtime record(s), {min(r[1] for r in rows)} to {max(r[1] for r in rows)}"
+    return when, '\u2714', GREEN, f"Updated: {len(rows):,} paid overtime record(s), {min(r[1] for r in rows)} to {max(r[1] for r in rows)}"
 
 
-db_o, db_b = make_card(tab_dash, None, px=12, py=6)
+db_o = tk.Frame(tab_dash, bg='white', highlightbackground=LINE, highlightthickness=1)
 try: db_o.pack(side='bottom', fill='x', padx=14, pady=(4, 8), before=tab_dash.pack_slaves()[0])
 except Exception: db_o.pack(side='bottom', fill='x', padx=14, pady=(4, 8))
-tk.Label(db_b, text='Status Board', font=FB, fg=INK, bg='white').grid(row=0, column=0, sticky='w', padx=(0, 18))
-for _c, _t in enumerate(('Last updated', 'Status', 'Details'), 1): tk.Label(db_b, text=_t, font=('Segoe UI', 9), fg=MUTED, bg='white').grid(row=0, column=_c, sticky='w', padx=(0, 18))
-db_b.columnconfigure(3, weight=1)
-DBOARD = {}
-for _r, (_k, _n) in enumerate((('WH', 'Work Hour Report'), ('LB', 'Leave Balance Report'), ('PO', 'Paid OT')), 1):
-    tk.Label(db_b, text=_n, font=FN, fg=INK, bg='white').grid(row=_r, column=0, sticky='w', padx=(0, 18))
-    _t = tk.Label(db_b, text='-', font=FN, fg=INK, bg='white', width=18, anchor='w'); _t.grid(row=_r, column=1, sticky='w', padx=(0, 18))
-    _m = tk.Label(db_b, text='\u274c', font=('Segoe UI Symbol', 11), fg=ERROR_RED, bg='white'); _m.grid(row=_r, column=2, padx=(0, 18))
-    _d = tk.Label(db_b, text='', font=('Segoe UI', 9), fg=MUTED, bg='white', anchor='w', justify='left', width=1); _d.grid(row=_r, column=3, sticky='ew')
-    _d.bind('<Configure>', lambda e: e.widget.config(wraplength=max(100, e.width - 6)))
-    DBOARD[_k] = (_t, _m, _d)
+db_b = tk.Frame(db_o, bg='white'); db_b.pack(fill='x', padx=10, pady=5)
+tk.Label(db_b, text='Status Board', font=FB, fg=INK, bg='white').pack(side='left', padx=(0, 6))
+DBOARD, _TIP = {}, {'w': None}
+
+
+def _tip_show(widget, text):
+    _tip_hide()
+    try:
+        w = tk.Toplevel(root); w.wm_overrideredirect(True); w.wm_geometry(f'+{widget.winfo_rootx()}+{widget.winfo_rooty() - 34}')
+        tk.Label(w, text=text, font=('Segoe UI', 9), bg='#fffbe6', fg=INK, relief='solid', bd=1, padx=6, pady=3, wraplength=520, justify='left').pack(); _TIP['w'] = w
+    except Exception: pass
+
+
+def _tip_hide(_e=None):
+    try:
+        if _TIP['w']: _TIP['w'].destroy()
+    except Exception: pass
+    _TIP['w'] = None
+
+
+for _k, _n in (('WH', 'Work Hour Report'), ('LB', 'Leave Balance Report'), ('PO', 'Paid OT')):
+    tk.Label(db_b, text='|', font=FN, fg=LINE, bg='white').pack(side='left', padx=6)
+    tk.Label(db_b, text=_n, font=FN, fg=INK, bg='white').pack(side='left', padx=(0, 6))
+    _t = tk.Label(db_b, text='-', font=('Segoe UI', 9), fg=MUTED, bg='white'); _t.pack(side='left', padx=(0, 4))
+    _m = tk.Label(db_b, text='\u274c', font=('Segoe UI Symbol', 10), fg=ERROR_RED, bg='white'); _m.pack(side='left', padx=(0, 4))
+    _d = tk.Label(db_b, text='', font=('Segoe UI', 9), fg=MUTED, bg='white'); _d.pack(side='left')
+    DBOARD[_k] = (_t, _m, _d, {'full': ''})
+    for _w in (_t, _m, _d): _w.bind('<Enter>', lambda e, k=_k: _tip_show(e.widget, DBOARD[k][3]['full'])); _w.bind('<Leave>', _tip_hide)
 
 
 def _dboard_update():
-    for k, (t, m, d) in DBOARD.items():
+    for k, (t, m, d, tip) in DBOARD.items():
         try: when, mark, col, text = _po_status() if k == 'PO' else status_row(k)
         except Exception: continue
-        t.config(text=when); m.config(text=mark, fg=col); d.config(text=' '.join(text.split()), fg=col if col == ERROR_RED else MUTED)
+        text = ' '.join(str(text).split()); tip['full'] = text
+        t.config(text=when.replace(f' {datetime.now():%Y}', '') if when else '-'); m.config(text=mark, fg=col)
+        d.config(text=(text if len(text) <= 34 else text[:33] + '\u2026'), fg=col if col == ERROR_RED else MUTED)
+        if k == 'PO':
+            try: po_msg_v.set(_po_status()[3] if mark == '\u2714' else 'No Paid OT file loaded yet.')
+            except Exception: pass
 
 
 _board_update_orig = board_update
@@ -7232,6 +7435,60 @@ def board_update():
     _board_update_orig(); _dboard_update()
 
 
+# ---- Admin: the encrypted diagnostic files of this PC (Decibel page dumps, logs, tamper log) as one readable zip, for the program owner
+def _diag_text(p):
+    with _bi.open(p, 'rb') as f: raw = f.read()
+    if raw[:6] == LOCAL_MAGIC: return local_open(raw)
+    out = []
+    for l in raw.decode('utf-8-sig', 'replace').splitlines():
+        if l.startswith(('ESL1:', 'ESL2:')):
+            try: l = _line_open(l)
+            except Exception: l = '[could not be opened with this key] ' + l[:40]
+        out.append(l)
+    return ('\n'.join(out) + '\n').encode('utf-8')
+
+
+def ui_export_diag():
+    if not SESSION.get('admin'): messagebox.showinfo('Diagnostics', 'Only the Admin can do this.', parent=root); return
+    import zipfile
+    d = os.path.join(rep_folder(), 'Diagnostics'); os.makedirs(d, exist_ok=True)
+    out = os.path.join(d, f'EnrollSync_Diagnostics_{datetime.now():%Y%m%d_%H%M%S}.zip'); n = 0; files = []
+    for fn in sorted(os.listdir(APP)):
+        b = fn.lower()
+        if os.path.isfile(os.path.join(APP, fn)) and ((b.startswith('last_') and b.endswith(('.html', '.htm', '.txt'))) or b == 'server_check.log' or b.endswith('_log.csv')): files.append((fn, os.path.join(APP, fn)))
+    tl = os.path.join(shared_dir(), 'tamper.log')
+    if os.path.isfile(tl): files.append(('tamper.log', tl))
+    with zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED) as z:
+        for fn, p in files:
+            try: z.writestr(fn, _diag_text(p)); n += 1
+            except Exception as e: z.writestr(fn + '.error.txt', str(e))
+    LP_STATE['out'] = d; log(f'Diagnostics exported ({n} file(s)): {out}')
+    messagebox.showinfo('Diagnostics', f'{n} file(s) were opened and saved as a readable zip:\n{out}\n\nIt contains pages and records of Decibel - send it only to the program owner and delete it afterwards.', parent=root)
+    try: os.startfile(d)
+    except Exception: pass
+
+
+# ---- Download folder of the template and the status / progress / rejection files: asked the FIRST time on a PC, then always the same folder
+def dl_folder(ask=True):
+    d = cfg.get('dl_dir') or ''
+    if d and os.path.isdir(d): return d
+    if not ask: return ''
+    d = filedialog.askdirectory(parent=root, title='Choose the folder for the template and the status files (asked only this once on this PC)')
+    if not d: return ''
+    d = os.path.normpath(d); cfg['dl_dir'] = d; save_json(CFG_FILE, cfg); log(f'Download folder of this PC: {d}')
+    return d
+
+
+def dl_change():
+    d = filedialog.askdirectory(parent=root, title='New folder for the template and the status files', initialdir=cfg.get('dl_dir') or None)
+    if not d: return
+    cfg['dl_dir'] = os.path.normpath(d); save_json(CFG_FILE, cfg)
+    messagebox.showinfo('Download folder', f'From now on the template and the status files are saved in:\n{cfg["dl_dir"]}', parent=root)
+
+
+ttk.Button(lp_bar, text='Download folder', command=dl_change).pack(side='left', padx=(10, 0))
+
+
 # ---- The rejection file of every finished run is saved by itself (Reports folder \ Leave Posting), the name has the date and time
 LP_REJ_HEAD = ['Emp ID', 'Leave Type', 'From Date', 'To Date', 'Rejected At', 'Rejection', 'Full Reason', 'Remarks', 'Workhour Remarks', 'Leave Balance']
 
@@ -7239,7 +7496,7 @@ LP_REJ_HEAD = ['Emp ID', 'Leave Type', 'From Date', 'To Date', 'Rejected At', 'R
 def lp_auto_reject():
     rows = lp_reject_report()
     if not rows: return
-    d = os.path.join(rep_folder(), 'Leave Posting'); os.makedirs(d, exist_ok=True)
+    d = dl_folder(False) or os.path.join(rep_folder(), 'Leave Posting'); os.makedirs(d, exist_ok=True)           # the chosen folder; before one is chosen: Reports folder\Leave Posting
     fp = os.path.join(d, f'Leave_Posting_Rejection_Report_{datetime.now():%Y%m%d_%H%M%S}.xlsx'); lp_write_table(fp, LP_REJ_HEAD, rows)
     LP_STATE['out'] = d; log(f'Leave Posting: rejection file saved automatically ({len(rows)} row(s)): {fp}')
     try: lp_out.config(text=lp_out.cget('text') + f'   |   Rejection file saved ({len(rows)})', cursor='hand2')
