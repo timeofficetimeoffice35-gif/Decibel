@@ -5182,27 +5182,42 @@ def lp_lu_row(avc):
     return [idx, avc[0], lt, ds, ds, '1', rem]
 
 
+def lu_dup_rows(left, msg):
+    """The row(s) that an 'Already Entered' message names (ID + From Date) -> [(row number, row)]; [] = not that message / row not found."""
+    m = re.search(r'already entered.*?\bID\s*:\s*(\d+).*?From Date\s*:\s*(\d{4}-\d{2}-\d{2})', str(msg), re.I | re.S)
+    if not m: return []
+    return [(i, r) for i, r in left if str(r[1]).strip() == m[1] and lp_date(r[3]) and lp_date(r[3]).isoformat() == m[2]]
+
+
 def lp_stage3(rows):
     """Thread: post the AVC rows to LeaveUplift (in chunks of cfg 'lu_chunk', default 400 rows, so a big file never runs into the page time-out), then look them up in Decibel (read only, in parallel)."""
     try: chunk = max(50, int(cfg.get('lu_chunk') or 400))
     except (TypeError, ValueError): chunk = 400
-    parts, res_parts, failed, echoed = [rows[i:i + chunk] for i in range(0, len(rows), chunk)], [], set(), set()
+    parts, res_parts, failed, echoed = [rows[i:i + chunk] for i in range(0, len(rows), chunk)], [], {}, set()       # failed: row number -> why
     with LU_LOCK:
         for pi, part in enumerate(parts):
-            echo = []
-            try: ok, msg = lu_post(part, manual=True, echo=echo)
-            except Exception as e: ok, msg = False, str(e)
-            if ok is True: echoed.update(echo)                                                         # Decibel itself listed these rows under 'Successfully Posted..'
-            res_parts.append((ok, msg)); tag = f' (part {pi + 1} / {len(parts)})' if len(parts) > 1 else ''
-            log('Leave Posting [LeaveUplift] rows sent' + tag + ': ' + ' || '.join(' | '.join(map(str, r)) for r in part)[:1500])
-            lu_log('leave', LP_STATE['file'] + tag, len(part), ok, msg); log(f'Leave Posting [LeaveUplift] {len(part)} row(s) from "{LP_STATE["file"]}"{tag}: ' + {True: 'POSTED', False: 'FAILED', None: 'NOT CONFIRMED - check the result in Decibel'}[ok] + f' - {msg}')
-            if ok is False: failed.update(range(pi * chunk, pi * chunk + len(part)))
+            tag = f' (part {pi + 1} / {len(parts)})' if len(parts) > 1 else ''
+            left = list(enumerate(part, pi * chunk))
+            while left:                                                                                # Decibel refuses the WHOLE paste for one 'Already Entered' row: take that row out and post the rest again
+                send, echo = [r for _, r in left], []
+                try: ok, msg = lu_post(send, manual=True, echo=echo)
+                except Exception as e: ok, msg = False, str(e)
+                if ok is True: echoed.update(echo)                                                     # Decibel itself listed these rows under 'Successfully Posted..'
+                log('Leave Posting [LeaveUplift] rows sent' + tag + ': ' + ' || '.join(' | '.join(map(str, r)) for r in send)[:1500])
+                lu_log('leave', LP_STATE['file'] + tag, len(send), ok, msg); log(f'Leave Posting [LeaveUplift] {len(send)} row(s) from "{LP_STATE["file"]}"{tag}: ' + {True: 'POSTED', False: 'FAILED', None: 'NOT CONFIRMED - check the result in Decibel'}[ok] + f' - {msg}')
+                dup = lu_dup_rows(left, msg) if ok is False else []
+                if not dup:
+                    res_parts.append((ok, msg))
+                    if ok is False: failed.update({i: f'Posting failed: {msg}'[:300] for i, _ in left})
+                    break
+                for i, r in dup: failed[i] = f'Already Entered in Decibel ({r[1]}, {lp_date(r[3]):%d-%b-%Y})'
+                left = [x for x in left if x not in dup]
+    if not res_parts: res_parts = [(False, 'every row is already entered in Decibel')]
     oks = [o for o, _ in res_parts]
     ok = False if all(o is False for o in oks) else True if all(o is True for o in oks) else None
     msg = res_parts[0][1] if len(res_parts) == 1 else f'{len(parts)} parts: ' + ' | '.join(f'{i + 1}: {m}'[:120] for i, (_, m) in enumerate(res_parts))
-    LP_Q.put(('posted', ok, msg))
+    LP_Q.put(('posted', ok, msg, failed))
     if ok is False: return
-    fail_msg = next((m for o, m in res_parts if o is False), '')
     try:
         ln = lambda t: LP_TYPES.get(str(t).strip(), t)                                                 # code 9 -> 'Compensatory Leave' (name shown in the Decibel Leave Type list)
         keyof = lambda r: (str(r[1]).strip(), lp_date(r[3]))
@@ -5214,7 +5229,7 @@ def lp_stage3(rows):
     out = []
     for i, r in enumerate(rows):
         d1 = d2 = lp_date(r[3]) or parse_date(r[3]); found, note = False, ''
-        if i in failed: out.append((False, f'Posting failed: {fail_msg}'[:300])); continue                 # its part was not posted at all
+        if i in failed: out.append((False, failed[i])); continue                                           # this row was not posted
         if keyof(r) in confirmed: out.append((True, '')); continue                                         # listed by Decibel itself after the Post
         if d1 is None: out.append((False, 'Date is not readable')); continue
         for (emp, lt, _mo), grid, nt in res:
@@ -5852,9 +5867,9 @@ def lp_handle(m):
         if not good: LP_STATE['busy'] = False; return
         lp_post_rows(good)
     elif kind == 'posted':
-        _, ok, msg = m
+        _, ok, msg, failed = m
         if ok is False:
-            for j in LP_STATE['jobs']: LP3.remove(j['i3']); lp4_add_posted(j['r'], f'Posting failed: {msg}'[:300])
+            for i, j in enumerate(LP_STATE['jobs']): LP3.remove(j['i3']); lp4_add_posted(j['r'], failed.get(i, f'Posting failed: {msg}'[:300]))
             LP_STATE['jobs'] = []; LP_STATE['busy'] = False; lp_say(f'Leave Uplifter posting failed: {msg}', ERROR_RED); return
         for j in LP_STATE['jobs']: LP3.set_status(j['i3'], 'Awaiting verification')
         lp_say('Posted. Verifying the leaves in Decibel ...')
