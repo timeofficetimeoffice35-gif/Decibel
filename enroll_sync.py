@@ -1938,13 +1938,22 @@ class DcSession:
         last = None
         for attempt in range(3 if retry else 1):
             if attempt: time.sleep((2, 5)[attempt - 1])
+            t0 = time.time()
             try:
-                req = urllib.request.Request(url, data=data, headers={'Connection': 'close'})
+                req = urllib.request.Request(url, data=data, headers={'Connection': 'close', 'Accept-Encoding': 'gzip'})   # gzip: big reports travel much smaller (if the server supports it)
                 with self.op.open(req, timeout=self.timeout) as r:
-                    return r.geturl(), r.read(), r.headers
+                    first = time.time() - t0                                   # waiting for the server
+                    body = r.read(); wire = len(body)
+                    if r.headers.get('Content-Encoding', '').strip().lower() == 'gzip':
+                        import gzip
+                        body = gzip.decompress(body)
+                    if time.time() - t0 >= 3 or wire >= 1 << 20:
+                        log(f'Timing: server {first:.1f}s + transfer {time.time() - t0 - first:.1f}s, {wire // 1024} KB received' + (f' ({len(body) // 1024} KB unpacked)' if len(body) != wire else ' (not compressed)'))
+                    return r.geturl(), body, r.headers
             except Exception as e:
                 if not self.transient(e): raise
                 last = e
+                log(f'Timing: connection failed after {time.time() - t0:.1f}s (attempt {attempt + 1}): {e}')
         raise last
 
     def go(self, url, fields=None, retry=True):
@@ -3790,7 +3799,7 @@ RUN = {}                                    # kind -> {'state': 'run' | 'ok' | '
 def run_report(kind, manual=False, ses=None):
     """Download one report now (EMP = employee list, WH, LB). Returns the status text. Called by the buttons and by the timer."""
     RUN[kind] = {'state': 'run', 'note': 'Downloading ...'}; good = False
-    who = (cfg.get('dc_user', ''), cfg.get('dc_pass', ''))
+    who = (cfg.get('dc_user', ''), cfg.get('dc_pass', '')); started = time.time()
     try:
         if kind == 'EMP':
             if not cfg['list_url'].strip(): msg = 'No link'
@@ -3819,6 +3828,7 @@ def run_report(kind, manual=False, ses=None):
     except Exception as e:
         if isinstance(e, LoginFailed): LIST['refused'] = who
         msg = f'FAILED {datetime.now():%d %b %H:%M}: {e}'; log(f'{kind} report download failed: {e}')
+    msg += f'  (took {time.time() - started:.0f}s)'; log(f'Timing: {kind} total {time.time() - started:.1f}s')
     RUN[kind] = {'state': 'ok' if good else 'fail', 'note': msg}
     vstat[kind].set(msg); return msg
 
