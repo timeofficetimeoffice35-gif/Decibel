@@ -4336,13 +4336,13 @@ def lu_echo_rows(page):
     return out
 
 
-def lu_post(rows, url=None, manual=True, echo=None):
+def lu_post(rows, url=None, manual=True, echo=None, ses=None, again=True):
     """The LeaveUplift page itself: log in, Client = Service Tyres, paste the rows into the box, press Post -> (ok, page message).
     ok = True (page says success) / False (page says error) / None (the page gave no clear answer - look at last_leaveuplift.html)."""
     url, who = url or LU_URL, (cfg.get('dc_user', ''), cfg.get('dc_pass', ''))
     if not all(who): raise ValueError('enter the Decibel User ID and Password in the Login section (Sourcing tab)')
     if not manual and LIST.get('refused') == who: raise LoginFailed('this Decibel login was refused earlier - correct it in the Login section (Sourcing tab) (a wrong password is not sent again)')
-    ses = DcSession(*who); ses.timeout = 180
+    ses = ses or DcSession(*who); ses.timeout = 180; t0 = time.time()                  # a session that is already signed in is used again
     has_login = lambda: _dc_has_login(ses.page, ses.url)
 
     def dump(why):
@@ -4393,12 +4393,19 @@ def lu_post(rows, url=None, manual=True, echo=None):
                 and (re.search(r'\bpost\b', ' '.join((e.get('v') or '', e.get('x') or '')).lower()) or (e['n'] or '').lower().endswith('post'))), None)
     if btn is None: dump('Post button not found'); raise ValueError('the Post button was not found on the LeaveUplift page - saved as last_leaveuplift.html')
     before = set(re.split(r'(?<=[.!?])\s+', _dc_plain(ses.page)))
+    t1 = time.time()
     try: ses.go(action, _dc_payload(form, {sn: cv, ta: lu_text(rows), '__EVENTTARGET': '', '__EVENTARGUMENT': ''}, btn['n']), retry=False)          # Post (pressed once, never resent automatically)
     except Exception as e:
         if DcSession.transient(e):                                                     # the connection dropped while / after sending: the server may or may not have saved the rows -> do NOT resend, let the Decibel check decide
             return None, f'Connection dropped while posting ({e}) - not resent (could double-post); checking in Decibel whether the leaves were saved'
         raise
+    if has_login():                                                                    # the session had expired at the Post: Decibel showed the login page, so these rows were not taken
+        if again:
+            log('Leave Posting [LeaveUplift] the Decibel session had expired - signing in again and posting the same rows')
+            return lu_post(rows, url, manual, echo, ses, again=False)
+        dump('login page after Post'); return False, 'Decibel session expired at the Post, also after signing in again - these rows were not posted'
     dump(f'{len(rows)} row(s) posted')
+    log(f'Leave Posting [time] login + page: {t1 - t0:.0f} s, Post of {len(rows)} row(s): {time.time() - t1:.0f} s')
     if echo is not None:
         try: echo.extend(lu_echo_rows(ses.page))
         except Exception: pass
@@ -5195,12 +5202,13 @@ def lp_stage3(rows):
     except (TypeError, ValueError): chunk = 400
     parts, res_parts, failed, echoed = [rows[i:i + chunk] for i in range(0, len(rows), chunk)], [], {}, set()       # failed: row number -> why
     with LU_LOCK:
+        ses = DcSession(cfg.get('dc_user', ''), cfg.get('dc_pass', ''))                        # one login for all parts and re-posts
         for pi, part in enumerate(parts):
             tag = f' (part {pi + 1} / {len(parts)})' if len(parts) > 1 else ''
             left = list(enumerate(part, pi * chunk))
             while left:                                                                                # Decibel refuses the WHOLE paste for one 'Already Entered' row: take that row out and post the rest again
                 send, echo = [r for _, r in left], []
-                try: ok, msg = lu_post(send, manual=True, echo=echo)
+                try: ok, msg = lu_post(send, manual=True, echo=echo, ses=ses)
                 except Exception as e: ok, msg = False, str(e)
                 if ok is True: echoed.update(echo)                                                     # Decibel itself listed these rows under 'Successfully Posted..'
                 log('Leave Posting [LeaveUplift] rows sent' + tag + ': ' + ' || '.join(' | '.join(map(str, r)) for r in send)[:1500])
@@ -5224,7 +5232,9 @@ def lp_stage3(rows):
         confirmed = set() if str(cfg.get('lp_check') or 'echo').lower() == 'full' else echoed       # cfg 'lp_check' = 'full' -> every leave is searched in Decibel as before
         look = [r for i, r in enumerate(rows) if i not in failed and keyof(r) not in confirmed]
         log(f'Leave Posting [Decibel check] {sum(1 for i, r in enumerate(rows) if i not in failed and keyof(r) in confirmed)} row(s) confirmed by the Decibel "Successfully Posted" list, {len(look)} row(s) searched in Decibel')
+        t2 = time.time()
         with LD_LOCK: res = ld_run(ld_items([[*r[:2], ln(r[2]), lp_date(r[3]), lp_date(r[4]), *r[5:]] for r in look]), manual=True, workers=lp_workers())
+        log(f'Leave Posting [time] Decibel check of {len(look)} row(s): {time.time() - t2:.0f} s')
     except Exception as e: LP_Q.put(('verified', None, str(e))); return
     out = []
     for i, r in enumerate(rows):
