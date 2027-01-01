@@ -5125,7 +5125,7 @@ def lp_stage1(path, upl=True):
             items.append({'avc': [r['id'], lp_us(r['leave']), '9', r['ot']], 'cp': True, 'status': 'Selected', 'key': k, 'n_posted': n_posted.get(k, 0), 'show': [r['id'], fd(r['od']), fd(r['od']), days], 'src': r})
         n_cp = sum(1 for i in items if i['cp']); btn = lp_save_btn(form) if n_cp else None
         if n_cp and btn is None: lp_dump(ses, 'save button not found'); raise ValueError('the Save button was not found on the CPL Entitlement page - nothing was saved. last_cplentitlement.html is in the EnrollSync settings folder')
-        LP_Q.put(('a1', {'upl': upl, 'ses': ses, 'form': form, 'over': {**client, **over2}, 'who': who, 'btn': btn, 'items': items, 'rej': rej, 'fixed': fixed, 'range': (d_from, d_to), 'page': ses.page}))
+        LP_Q.put(('a1', {'upl': upl, 'ses': ses, 'form': form, 'over': {**client, **over2}, 'client': client, 'btn': btn, 'items': items, 'rej': rej, 'fixed': fixed, 'range': (d_from, d_to), 'page': ses.page}))
     except Exception as e: LP_Q.put(('error', str(e)))
 
 
@@ -5157,49 +5157,64 @@ def lp_ticks(g):
     return over
 
 
-def lp_save_one_by_one(ctx):
-    """The common Save was refused (one bad row stops all of them): every row is saved alone and checked on a freshly loaded list.
-    -> [(ok, reason)] in the order of the CP items. ok None = sent, but it could not be checked."""
-    cps = [i for i in ctx['items'] if i['cp']]; out = []
-    ses = DcSession(*ctx['who']); ses.timeout = 180
+def lp_save_all(ctx):
+    """All CP rows are saved together. Decibel refuses the whole Save for one bad row and does not name it, so a refused group is cut in halves until the bad
+    row is alone. The list is loaded again after every Save and is the proof of what went in. -> [(ok, reason)] in the order of the CP items."""
+    cps = [i for i in ctx['items'] if i['cp']]; out = [None] * len(cps); ses = ctx['ses']
     rows_of = lambda grid, k: [g for g in grid if lp_key(g['emp'], g['date']) == k]
-    done = lambda grid, k: sum(1 for g in rows_of(grid, k) if g['posted'])
-    free = lambda grid, k: next((g for g in rows_of(grid, k) if not g['posted'] and g['cb']), None)
-    page = None                                                                                  # (grid, form, client) of the list as it is now
-    for n, it in enumerate(cps, 1):
-        LP_Q.put(('say', f'Saving CPL rows one by one: {n} of {len(cps)} ...'))
-        k, sent = it['key'], False
+    done = lambda grid, n: sum(1 for g in rows_of(grid, cps[n]['key']) if g['posted']) > cps[n]['n_posted']
+    free = lambda grid, n: next((g for g in rows_of(grid, cps[n]['key']) if not g['posted'] and g['cb']), None)
+    def load():                                                                                  # only the dates that are still open: a shorter list loads faster
+        ds = [cps[n]['src']['od'] for n in range(len(cps)) if out[n] is None] or list(ctx['range'])
+        return lp_open_grid(ses, min(ds), max(ds))
+    page = (lp_grid(ses.page), ctx['form'], ctx['client'])                                       # the list of step 1 is still open
+    first = [n for n, it in enumerate(cps) if not it['n_posted']]
+    groups = ([first] if first else []) + [[n] for n, it in enumerate(cps) if it['n_posted']]      # a second CPL on the same date is the risky one: saved on its own, after the others
+    errors = saves = 0
+    while groups:
+        grp = groups.pop(0); sent = []
         try:
-            if page is None: page = lp_open_grid(ses, *ctx['range'])
-            grid, form, client = page
-            if done(grid, k) > it['n_posted']: out.append((True, 'saved')); continue              # already went in with the common Save
-            g = free(grid, k); btn = lp_save_btn(form)
-            if g is None: out.append((False, 'the row is no longer in the CPL Entitlement list')); continue
-            if btn is None: out.append((False, 'the Save button was not found')); continue
-            page, sent = None, True
-            ok, msg = lp_save_rows(ses, form, btn, {**client, **lp_ticks(g)})
-            page = lp_open_grid(ses, *ctx['range'])                                               # the list itself is the proof
-            if done(page[0], k) > it['n_posted']: out.append((True, msg))
-            elif free(page[0], k) is not None: out.append((False, lp_why(msg) if ok is False else 'the row is still open after Save'))
-            else: out.append((ok, lp_why(msg)))
+            if page is None: page = load()
+            grid, form, base = page
+            over, btn = dict(base), lp_save_btn(form)
+            if btn is None: raise ValueError('the Save button was not found')
+            for n in grp:
+                if done(grid, n): out[n] = (True, 'saved'); continue
+                g = free(grid, n)
+                if g is None: out[n] = (False, 'the row is no longer in the CPL Entitlement list'); continue
+                over.update(lp_ticks(g)); sent.append(n)
+            if not sent: continue
+            saves += 1; LP_Q.put(('say', f'Saving {len(sent)} CPL row(s) together (Save {saves}), {out.count(None)} row(s) left ...'))
+            page = None
+            ok, msg = lp_save_rows(ses, form, btn, over)
+            page = load(); errors = 0
+            left = []
+            for n in sent:
+                if done(page[0], n): out[n] = (True, msg)
+                elif free(page[0], n) is not None: left.append(n)
+                else: out[n] = (ok, lp_why(msg))
+            if len(sent) == 1 and left: out[left[0]] = (False, lp_why(msg) if ok is False else 'the row is still open after Save')
+            elif left:
+                h = (len(left) + 1) // 2; groups[:0] = [x for x in (left[:h], left[h:]) if x]
         except Exception as e:
-            page = None; out.append((None if sent else False, str(e)))
+            page = None; errors += 1; log(f'Leave Posting [CPL Entitlement]: {e}')
+            for n in sent: out[n] = (None, str(e))                                              # sent but not checked
+            if not sent: groups.insert(0, grp)
+            if errors >= 3:                                                                      # the site does not answer: stop trying
+                out = [x if x is not None else (False, str(e)) for x in out]; break
     return out
 
 
 def lp_stage2(ctx):
     """Thread: SAVE the ticked rows on the CPL Entitlement page."""
-    ses, form, btn = ctx['ses'], ctx['form'], ctx['btn']
     n_cp = sum(1 for i in ctx['items'] if i['cp']); each = None
     try:
-        ok, msg = lp_save_rows(ses, form, btn, ctx['over'])
+        each = lp_save_all(ctx); good = sum(1 for o, _ in each if o is not False)
+        ok = True if all(o for o, _ in each) else None if good else False
+        msg = f'{good} of {n_cp} row(s) went through, {n_cp - good} rejected'
+        bad = next((r for o, r in each if o is False), '')
+        if bad: msg += f' ({lp_why(bad)})'
     except Exception as e: ok, msg = False, str(e)
-    if ok is False:
-        log(f'Leave Posting [CPL Entitlement]: common Save refused ({lp_why(msg)}) - saving {n_cp} row(s) one by one')
-        try:
-            each = lp_save_one_by_one(ctx); good = sum(1 for o, _ in each if o is not False)
-            ok, msg = (True if all(o for o, _ in each) else None if good else False), f'one by one: {good} of {n_cp} row(s) went through, {n_cp - good} rejected'
-        except Exception as e: msg = f'{msg} | row by row save failed: {e}'
     lu_log('cpl', LP_STATE['file'], n_cp, ok, msg); log(f'Leave Posting [CPL Entitlement] "{LP_STATE["file"]}": ' + {True: 'SAVED', False: 'FAILED', None: 'NOT CONFIRMED / PARTLY'}[ok] + f' - {msg}')
     LP_Q.put(('saved', ok, msg, each))
 
@@ -5925,7 +5940,7 @@ def lp_handle(m):
                 if it['cp']: LP1.set_status(it['i1'], 'Saved' if r_ok else 'Not confirmed')
                 keep.append(it['avc'])
         if ok is False: lp_say(f'The CPL Entitlement page did not save: {msg}', ERROR_RED)
-        elif each: lp_say(f'CPL save {msg}', INK)
+        elif each: lp_say(f'CPL save: {msg}', INK)
         if not ctx['upl']:                                                                          # CPL Balance only: the process ends after the save
             LP_STATE['busy'] = False; lp_autosave()
             if each and ok is not False: lp_say(f'Done: CPL save {msg}. Leave Uplift was not ticked.', GREEN if ok else INK)
@@ -7649,4 +7664,4 @@ else:
 # build 2026-12-21 (locked folder: the exe logs in to the share with the folder account by itself; the account is set in Admin setup / Users panel and goes into the setup file)
 # build 2026-12-21 (Users panel shows whether the data folder is encrypted)
 # build 2026-12-21 (User list: 'Make Admin' button moves the Admin role to another approved user)
-# build 2027-01-01 (CPL Balance: when the common Save is refused, the rows are saved one by one, so only the bad row is rejected)
+# build 2027-01-01 (CPL Balance: all rows are saved together; a refused Save is cut in halves, so only the bad row is rejected)
