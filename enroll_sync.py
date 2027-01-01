@@ -5049,6 +5049,34 @@ def lp_message(ses, before):
     return (False if any(w in low for w in _LU_BAD) else True if any(w in low for w in _LU_GOOD) else None), msg
 
 
+def lp_open_grid(ses, d_from, d_to):
+    """CPL Entitlement page -> client -> dates -> GET. -> (grid rows, form, the client / date fields). Raises ValueError when the list does not load."""
+    dc_enter(ses, LP_URL); form = lp_form(ses)
+    if form is None: lp_dump(ses, 'form not found'); raise ValueError('CPL Entitlement page not recognised - saved as last_cplentitlement.html in the EnrollSync settings folder')
+    sel = next((e for e in form['els'] if e['t'] == 'select' and (e.get('n') or '').endswith('ddl_Client')), None)
+    cv, on = next(((v, s) for v, tx, s in (sel['opts'] if sel else []) if CLIENT_RE.search(' '.join(tx.lower().split()))), (None, False))
+    if cv is None: lp_dump(ses, 'client not in the list'); raise ValueError("Client 'Service Tyres Private Limited' not found in the list")
+    if not on:                                                                                  # choose the client (the page answers with its own postback)
+        ses.go(urllib.parse.urljoin(ses.url, form['action']), _dc_payload(form, {sel['n']: cv, '__EVENTTARGET': sel['n'], '__EVENTARGUMENT': ''})); form = lp_form(ses)
+        if form is None: lp_dump(ses, 'form lost after client'); raise ValueError('the page changed unexpectedly after choosing the client - saved as last_cplentitlement.html')
+    over, bad_drop = {sel['n']: cv}, []
+    for suf, v in (('ddl_FDay', d_from.day), ('ddl_FMonth', d_from.month), ('ddl_FYear', d_from.year), ('ddl_TDay', d_to.day), ('ddl_TMonth', d_to.month), ('ddl_TYear', d_to.year)):
+        r_ = lp_set_drop(form, suf, v)
+        if r_: over[r_[0]] = r_[1]
+        else: bad_drop.append(suf)
+    if bad_drop: lp_dump(ses, 'dates'); raise ValueError(f'Could not set the From/To date in the dropdown ({d_from} -> {d_to}; missing: {", ".join(bad_drop)})')
+    sb, get = _dc_name(form, 'tb_SearchUser'), _dc_name(form, 'pb_Get')
+    if sb: over[sb] = ''
+    if not get: lp_dump(ses, 'GET button not found'); raise ValueError('the GET button was not found on the CPL Entitlement page - saved as last_cplentitlement.html')
+    data = [(a, b) for a, b in _dc_payload(form, over, get) if a != get] + [(get, 'GET')]
+    ses.go(urllib.parse.urljoin(ses.url, form['action']), _dc_with_event(data, [('__EVENTTARGET', ''), ('__EVENTARGUMENT', '')])); lp_dump(ses, f'after GET {d_from} -> {d_to}')
+    grid, form = lp_grid(ses.page), lp_form(ses)
+    if not grid or form is None:
+        em = re.search(r'id="[^"]*ErrMsg"[^>]*>(.*?)</', ses.page, re.S | re.I)
+        raise ValueError('The list did not load after GET (' + ('table found but empty' if grid is not None else 'table not found') + (f' | Message: {_dc_plain(em.group(1))}' if em and _dc_plain(em.group(1)) else '') + f' | Date range: {d_from} -> {d_to})')
+    return grid, form, over
+
+
 def lp_stage1(path, upl=True):
     """Thread (read only): file -> login -> client -> dates -> GET -> match + tick in memory. Nothing is saved here."""
     try:
@@ -5065,35 +5093,14 @@ def lp_stage1(path, upl=True):
         who, how = LP_STATE.get('cpl_who') or lp_cpl_who(), LP_STATE.get('cpl_as', 'Self')          # chosen on the main thread when the file was picked. Self = the User ID that signed in, Admin = the Admin ID saved with the 'Admin ID' button
         if not all(who): raise ValueError('the Admin Decibel User ID / Password is not saved yet - the Admin has to press the "Admin ID" button next to CPL Balance' if how == 'Admin' else 'enter the Decibel User ID and Password in the Login section (Sourcing tab)')
         log(f'Leave Posting [CPL Balance]: logging in to Decibel as {who[0]} ({how})')
-        ses = DcSession(*who); ses.timeout = 180; dc_enter(ses, LP_URL); form = lp_form(ses)
-        if form is None: lp_dump(ses, 'form not found'); raise ValueError('CPL Entitlement page not recognised - saved as last_cplentitlement.html in the EnrollSync settings folder')
-        sel = next((e for e in form['els'] if e['t'] == 'select' and (e.get('n') or '').endswith('ddl_Client')), None)
-        cv, on = next(((v, s) for v, tx, s in (sel['opts'] if sel else []) if CLIENT_RE.search(' '.join(tx.lower().split()))), (None, False))
-        if cv is None: lp_dump(ses, 'client not in the list'); raise ValueError("Client 'Service Tyres Private Limited' not found in the list")
-        if not on:                                                                                  # choose the client (the page answers with its own postback)
-            ses.go(urllib.parse.urljoin(ses.url, form['action']), _dc_payload(form, {sel['n']: cv, '__EVENTTARGET': sel['n'], '__EVENTARGUMENT': ''})); form = lp_form(ses)
-            if form is None: lp_dump(ses, 'form lost after client'); raise ValueError('the page changed unexpectedly after choosing the client - saved as last_cplentitlement.html')
+        ses = DcSession(*who); ses.timeout = 180
         d_from = min(r['od'] for r in cp); d_to = date.today()
         if d_to < d_from: d_to = d_from
-        over, bad_drop = {sel['n']: cv}, []
-        for suf, v in (('ddl_FDay', d_from.day), ('ddl_FMonth', d_from.month), ('ddl_FYear', d_from.year), ('ddl_TDay', d_to.day), ('ddl_TMonth', d_to.month), ('ddl_TYear', d_to.year)):
-            r_ = lp_set_drop(form, suf, v)
-            if r_: over[r_[0]] = r_[1]
-            else: bad_drop.append(suf)
-        if bad_drop: lp_dump(ses, 'dates'); raise ValueError(f'Could not set the From/To date in the dropdown ({d_from} -> {d_to}; missing: {", ".join(bad_drop)})')
-        sb, get = _dc_name(form, 'tb_SearchUser'), _dc_name(form, 'pb_Get')
-        if sb: over[sb] = ''
-        if not get: lp_dump(ses, 'GET button not found'); raise ValueError('the GET button was not found on the CPL Entitlement page - saved as last_cplentitlement.html')
-        data = [(a, b) for a, b in _dc_payload(form, over, get) if a != get] + [(get, 'GET')]
-        ses.go(urllib.parse.urljoin(ses.url, form['action']), _dc_with_event(data, [('__EVENTTARGET', ''), ('__EVENTARGUMENT', '')])); lp_dump(ses, f'after GET {d_from} -> {d_to}')
-        grid, form = lp_grid(ses.page), lp_form(ses)
-        if not grid or form is None:
-            em = re.search(r'id="[^"]*ErrMsg"[^>]*>(.*?)</', ses.page, re.S | re.I)
-            raise ValueError('The list did not load after GET (' + ('table found but empty' if grid is not None else 'table not found') + (f' | Message: {_dc_plain(em.group(1))}' if em and _dc_plain(em.group(1)) else '') + f' | Date range: {d_from} -> {d_to})')
-        avail, posted = {}, set()
+        grid, form, client = lp_open_grid(ses, d_from, d_to)
+        avail, posted, n_posted = {}, set(), {}
         for g in grid:
             k = lp_key(g['emp'], g['date'])
-            if g['posted']: posted.add(k)
+            if g['posted']: posted.add(k); n_posted[k] = n_posted.get(k, 0) + 1
             elif g['cb'] and k not in avail: avail[k] = g
         items, rej, fixed, over2 = [], [], 0, {}
         fd = lambda d, raw='': d.strftime('%d-%b-%Y') if d else raw
@@ -5115,10 +5122,10 @@ def lp_stage1(path, upl=True):
             m = re.match(r'^(\d{1,3}):(\d{2})', g['hours'])
             if g['cpl'] and m and int(m[1]) * 60 + int(m[2]) >= 360 and lp_num(g['cpl'][1], 99.0) < 1: over2[g['cpl'][0]] = '1'; fixed += 1; days = '1'       # 6:00+ hours but balance below 1 -> 1
             over2[g['cb'][0]] = g['cb'][1]
-            items.append({'avc': [r['id'], lp_us(r['leave']), '9', r['ot']], 'cp': True, 'status': 'Selected', 'show': [r['id'], fd(r['od']), fd(r['od']), days], 'src': r})
+            items.append({'avc': [r['id'], lp_us(r['leave']), '9', r['ot']], 'cp': True, 'status': 'Selected', 'key': k, 'n_posted': n_posted.get(k, 0), 'show': [r['id'], fd(r['od']), fd(r['od']), days], 'src': r})
         n_cp = sum(1 for i in items if i['cp']); btn = lp_save_btn(form) if n_cp else None
         if n_cp and btn is None: lp_dump(ses, 'save button not found'); raise ValueError('the Save button was not found on the CPL Entitlement page - nothing was saved. last_cplentitlement.html is in the EnrollSync settings folder')
-        LP_Q.put(('a1', {'upl': upl, 'ses': ses, 'form': form, 'over': {**over, **over2}, 'btn': btn, 'items': items, 'rej': rej, 'fixed': fixed, 'range': (d_from, d_to), 'page': ses.page}))
+        LP_Q.put(('a1', {'upl': upl, 'ses': ses, 'form': form, 'over': {**client, **over2}, 'who': who, 'btn': btn, 'items': items, 'rej': rej, 'fixed': fixed, 'range': (d_from, d_to), 'page': ses.page}))
     except Exception as e: LP_Q.put(('error', str(e)))
 
 
@@ -5130,17 +5137,71 @@ def lp_stage_uplift(path):
     except Exception as e: LP_Q.put(('error', str(e)))
 
 
+def lp_why(msg):
+    """The server's own sentence out of the page text, when it can be found."""
+    m = re.search(r'CPL already (?:posted|availed)[^.|]*', msg or '', re.I)
+    return m.group(0).strip() if m else msg
+
+
+def lp_save_rows(ses, form, btn, over):
+    """One press of Save for the ticked rows in `over` -> (True / False / None, message)."""
+    before = set(re.split(r'(?<=[.!?])\s+', _dc_plain(ses.page)))
+    ses.go(urllib.parse.urljoin(ses.url, form['action']), _dc_payload(form, over, btn['n'])); lp_dump(ses, 'after Save')
+    return lp_message(ses, before)
+
+
+def lp_ticks(g):
+    """The fields that tick one grid row (6:00+ Actual Hours with a CPL balance below 1 -> 1)."""
+    over, m = {g['cb'][0]: g['cb'][1]}, lp_mins(g.get('hours'))
+    if g['cpl'] and m is not None and m >= 360 and lp_num(g['cpl'][1], 99.0) < 1: over[g['cpl'][0]] = '1'
+    return over
+
+
+def lp_save_one_by_one(ctx):
+    """The common Save was refused (one bad row stops all of them): every row is saved alone and checked on a freshly loaded list.
+    -> [(ok, reason)] in the order of the CP items. ok None = sent, but it could not be checked."""
+    cps = [i for i in ctx['items'] if i['cp']]; out = []
+    ses = DcSession(*ctx['who']); ses.timeout = 180
+    rows_of = lambda grid, k: [g for g in grid if lp_key(g['emp'], g['date']) == k]
+    done = lambda grid, k: sum(1 for g in rows_of(grid, k) if g['posted'])
+    free = lambda grid, k: next((g for g in rows_of(grid, k) if not g['posted'] and g['cb']), None)
+    page = None                                                                                  # (grid, form, client) of the list as it is now
+    for n, it in enumerate(cps, 1):
+        LP_Q.put(('say', f'Saving CPL rows one by one: {n} of {len(cps)} ...'))
+        k, sent = it['key'], False
+        try:
+            if page is None: page = lp_open_grid(ses, *ctx['range'])
+            grid, form, client = page
+            if done(grid, k) > it['n_posted']: out.append((True, 'saved')); continue              # already went in with the common Save
+            g = free(grid, k); btn = lp_save_btn(form)
+            if g is None: out.append((False, 'the row is no longer in the CPL Entitlement list')); continue
+            if btn is None: out.append((False, 'the Save button was not found')); continue
+            page, sent = None, True
+            ok, msg = lp_save_rows(ses, form, btn, {**client, **lp_ticks(g)})
+            page = lp_open_grid(ses, *ctx['range'])                                               # the list itself is the proof
+            if done(page[0], k) > it['n_posted']: out.append((True, msg))
+            elif free(page[0], k) is not None: out.append((False, lp_why(msg) if ok is False else 'the row is still open after Save'))
+            else: out.append((ok, lp_why(msg)))
+        except Exception as e:
+            page = None; out.append((None if sent else False, str(e)))
+    return out
+
+
 def lp_stage2(ctx):
     """Thread: SAVE the ticked rows on the CPL Entitlement page."""
     ses, form, btn = ctx['ses'], ctx['form'], ctx['btn']
+    n_cp = sum(1 for i in ctx['items'] if i['cp']); each = None
     try:
-        before = set(re.split(r'(?<=[.!?])\s+', _dc_plain(ses.page)))
-        data = [(a, b) for a, b in _dc_payload(form, ctx['over'], btn['n'])]
-        ses.go(urllib.parse.urljoin(ses.url, form['action']), data); lp_dump(ses, 'after Save')
-        ok, msg = lp_message(ses, before)
+        ok, msg = lp_save_rows(ses, form, btn, ctx['over'])
     except Exception as e: ok, msg = False, str(e)
-    lu_log('cpl', LP_STATE['file'], sum(1 for i in ctx['items'] if i['cp']), ok, msg); log(f'Leave Posting [CPL Entitlement] "{LP_STATE["file"]}": ' + {True: 'SAVED', False: 'FAILED', None: 'NOT CONFIRMED'}[ok] + f' - {msg}')
-    LP_Q.put(('saved', ok, msg))
+    if ok is False:
+        log(f'Leave Posting [CPL Entitlement]: common Save refused ({lp_why(msg)}) - saving {n_cp} row(s) one by one')
+        try:
+            each = lp_save_one_by_one(ctx); good = sum(1 for o, _ in each if o is not False)
+            ok, msg = (True if all(o for o, _ in each) else None if good else False), f'one by one: {good} of {n_cp} row(s) went through, {n_cp - good} rejected'
+        except Exception as e: msg = f'{msg} | row by row save failed: {e}'
+    lu_log('cpl', LP_STATE['file'], n_cp, ok, msg); log(f'Leave Posting [CPL Entitlement] "{LP_STATE["file"]}": ' + {True: 'SAVED', False: 'FAILED', None: 'NOT CONFIRMED / PARTLY'}[ok] + f' - {msg}')
+    LP_Q.put(('saved', ok, msg, each))
 
 
 LP_REM = {}                                                                                      # (emp, date) -> the Remarks text that goes to LeaveUplift (for the progress report)
@@ -5835,6 +5896,7 @@ def lp_handle(m):
     kind = m[0]
     if kind == 'error':
         LP_STATE['busy'] = False; lp_say(f'Could not continue: {m[1]}', ERROR_RED); messagebox.showerror('Leave Posting', f'Could not continue:\n{m[1]}', parent=root)
+    elif kind == 'say': lp_say(m[1], INK)
     elif kind == 'a1':
         ctx = m[1]; LP_STATE['ctx'] = ctx
         for it in ctx['items']: it['i1'] = LP1.add(it['show'] + [it['status']], it['avc'])
@@ -5854,17 +5916,20 @@ def lp_handle(m):
             for it in ctx['items']: LP1.set_status(it['i1'], 'Not saved')
             LP_STATE['busy'] = False; lp_say('Cancelled - nothing was saved or posted.')
     elif kind == 'saved':
-        _, ok, msg = m; ctx = LP_STATE['ctx']; keep = []
+        _, ok, msg, each = m; ctx = LP_STATE['ctx']; keep = []; res = iter(each or [])
         for it in ctx['items']:
-            if it['cp'] and ok is False:
-                why = f'Save failed: {msg}'[:200]; r = it['src']; LP1.remove(it['i1']); LP2.add(it['show'][:3] + ['0', why], [r['id'], r['type'], r['leave'], r['ot'], why])
+            r_ok, r_msg = next(res, (ok, msg)) if it['cp'] else (True, '')
+            if it['cp'] and r_ok is False:
+                why = f'Save failed: {lp_why(r_msg)}'[:200]; r = it['src']; LP1.remove(it['i1']); LP2.add(it['show'][:3] + ['0', why], [r['id'], r['type'], r['leave'], r['ot'], why])
             else:
-                if it['cp']: LP1.set_status(it['i1'], 'Saved' if ok else 'Not confirmed')
+                if it['cp']: LP1.set_status(it['i1'], 'Saved' if r_ok else 'Not confirmed')
                 keep.append(it['avc'])
         if ok is False: lp_say(f'The CPL Entitlement page did not save: {msg}', ERROR_RED)
+        elif each: lp_say(f'CPL save {msg}', INK)
         if not ctx['upl']:                                                                          # CPL Balance only: the process ends after the save
             LP_STATE['busy'] = False; lp_autosave()
-            if ok is not False: lp_say(f'Done: CPL balance {"saved" if ok else "sent (not confirmed)"} for {len(keep)} row(s). Leave Uplift was not ticked.', GREEN if ok else INK)
+            if each and ok is not False: lp_say(f'Done: CPL save {msg}. Leave Uplift was not ticked.', GREEN if ok else INK)
+            elif ok is not False: lp_say(f'Done: CPL balance {"saved" if ok else "sent (not confirmed)"} for {len(keep)} row(s). Leave Uplift was not ticked.', GREEN if ok else INK)
             return
         lp_autosave(); lp_start_uplift(keep)
     elif kind == 'u1':                                                                              # Leave Uplift only
@@ -7584,3 +7649,4 @@ else:
 # build 2026-12-21 (locked folder: the exe logs in to the share with the folder account by itself; the account is set in Admin setup / Users panel and goes into the setup file)
 # build 2026-12-21 (Users panel shows whether the data folder is encrypted)
 # build 2026-12-21 (User list: 'Make Admin' button moves the Admin role to another approved user)
+# build 2027-01-01 (CPL Balance: when the common Save is refused, the rows are saved one by one, so only the bad row is rejected)
